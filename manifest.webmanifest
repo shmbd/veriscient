@@ -1,0 +1,17 @@
+{
+  "name": "VeriScient — Academic Plagiarism & Similarity Suite",
+  "short_name": "VeriScient",
+  "description": "Academic plagiarism and source similarity checker across PubMed, PubMed Central Full-Text, Europe PMC, CrossRef, Wikipedia, and local PDF/DOCX libraries.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f8f7f3",
+  "theme_color": "#14456b",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

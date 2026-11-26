@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VeriScient — Academic Plagiarism &amp; Source Similarity Suite</title>
+  <meta name="description" content="Privacy-first academic plagiarism and source similarity checker querying PubMed, PubMed Central Full-Text, Europe PMC, CrossRef, Wikipedia, and local PDF/DOCX reference libraries directly in your browser." />
+  <meta property="og:title" content="VeriScient — Academic Plagiarism &amp; Similarity Checker" />
+  <meta property="og:description" content="Word-level exact, patchwritten, and paraphrased plagiarism detection across 240M+ scholarly articles and local PDF/DOCX libraries." />
+  <meta property="og:type" content="website" />
+  <meta name="theme-color" content="#14456b" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&amp;family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,600;1,6..72,400&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+  <!-- Mozilla PDF.js for client-side multi-page PDF text extraction -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand-wrap">
+        <img src="./favicon.svg" alt="" class="brand-mark" width="30" height="30" />
+        <div>
+          <h1 class="brand-title">VeriScient</h1>
+          <span class="brand-tagline">Academic Plagiarism &amp; Source Similarity Suite</span>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <nav class="primary-nav" aria-label="Workspace navigation">
+          <button type="button" id="nav-check" class="nav-tab active" data-view="view-check">
+            Plagiarism Checker
+          </button>
+          <button type="button" id="nav-corpus" class="nav-tab" data-view="view-corpus">
+            Reference Corpus <span id="corpus-badge" class="count-chip">0</span>
+          </button>
+          <button type="button" id="nav-batch" class="nav-tab" data-view="view-batch">
+            Peer Batch Check
+          </button>
+          <button type="button" id="nav-history" class="nav-tab" data-view="view-history">
+            History <span id="history-badge" class="count-chip">0</span>
+          </button>
+        </nav>
+
+        <button type="button" id="theme-toggle-btn" class="theme-btn" aria-label="Toggle color theme">
+          Dark Mode
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace-shell">
+    <!-- ==================== VIEW 1: PLAGIARISM CHECKER ==================== -->
+    <section id="view-check" class="view-panel active" aria-labelledby="nav-check">
+      <div id="composer-card" class="surface-card">
+        <div class="composer-bar">
+          <span class="db-list-note">
+            Live sources: <strong>PubMed (37M)</strong> &middot; <strong>PMC Full-Text (10.5M)</strong> &middot; <strong>Europe PMC (43M)</strong> &middot; <strong>CrossRef (150M)</strong> &middot; <strong>Wikipedia</strong> &middot; <strong>Local Corpus</strong>
+          </span>
+          <div style="display: flex; gap: 0.45rem; flex-wrap: wrap;">
+            <button type="button" id="btn-demo-published" class="btn-secondary">Try Sample Paper Check</button>
+            <button type="button" id="btn-clear-form" class="btn-secondary">Clear</button>
+          </div>
+        </div>
+
+        <form id="check-form" class="composer-grid">
+          <div style="display: flex; flex-direction: column; gap: 0.75rem;">
+            <div class="field-row">
+              <div style="flex: 2; min-width: 210px;">
+                <label for="doc-title" class="field-label">Document / Manuscript Title</label>
+                <input id="doc-title" type="text" class="text-input" placeholder="e.g., Manuscript Draft or MS Thesis Literature Review" />
+              </div>
+              <div style="flex: 1; min-width: 165px;">
+                <label for="author-surname" class="field-label">Author Surname (Self-Citation Filter)</label>
+                <input id="author-surname" type="text" class="text-input" placeholder="Optional surname" />
+              </div>
+            </div>
+
+            <div>
+              <label for="doc-text" class="field-label">Manuscript Text (paste below or import .pdf / .docx / .txt on the right)</label>
+              <textarea id="doc-text" class="manuscript-textarea" placeholder="Paste your abstract, manuscript section, or student thesis draft here..."></textarea>
+              <div class="word-counter-row">
+                <span id="live-word-count">0 words</span>
+                <span>Documents remain private in your browser — only search phrases query public scholarly APIs</span>
+              </div>
+            </div>
+          </div>
+
+          <aside class="options-rail">
+            <label for="file-upload" id="file-dropzone" class="dropzone">
+              <input id="file-upload" type="file" accept=".pdf,.docx,.txt,.md" hidden />
+              <span class="dropzone-title">Import .pdf, .docx, or .txt</span>
+              <span class="dropzone-sub">Click or drag &amp; drop document</span>
+              <div id="uploaded-filename" class="file-chip"></div>
+            </label>
+
+            <label class="chk-label" for="chk-online">
+              <input id="chk-online" type="checkbox" checked />
+              <span>Search live online databases (<strong>PubMed</strong>, <strong>PMC Full-Text</strong>, <strong>Europe PMC</strong>, <strong>CrossRef</strong>, <strong>Wikipedia</strong>)</span>
+            </label>
+
+            <label class="chk-label" for="chk-excl-refs">
+              <input id="chk-excl-refs" type="checkbox" checked />
+              <span>Exclude <em>References / Bibliography</em></span>
+            </label>
+
+            <label class="chk-label" for="chk-excl-quotes">
+              <input id="chk-excl-quotes" type="checkbox" />
+              <span>Exclude quoted text (<code>"..."</code>)</span>
+            </label>
+
+            <label class="chk-label" for="chk-excl-small">
+              <input id="chk-excl-small" type="checkbox" />
+              <span>Exclude small matches (&lt; 9 words)</span>
+            </label>
+
+            <button type="submit" id="btn-submit-check" class="btn-primary">
+              Check Plagiarism &amp; Sources
+            </button>
+
+            <div id="scan-progress" class="scan-progress-wrap">
+              <div class="progress-track"><div id="progress-bar-fill" class="progress-fill"></div></div>
+              <div class="progress-label-row">
+                <span id="progress-step-text">Preparing scan...</span>
+                <button type="button" id="btn-cancel-scan" class="btn-secondary" style="padding: 0.15rem 0.45rem; font-size: 0.72rem;">Cancel</button>
+              </div>
+            </div>
+          </aside>
+        </form>
+      </div>
+
+      <!-- ==================== SIMILARITY REPORT ==================== -->
+      <div id="results-section" class="results-section">
+        <div id="coverage-banner" class="coverage-banner"></div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-kicker">Overall Similarity Index</div>
+            <div class="kpi-val-row">
+              <span id="kpi-overall" class="kpi-num">0.0%</span>
+              <span id="kpi-status-pill" class="status-pill pill-clean">Original</span>
+            </div>
+            <div id="kpi-ext-sub" class="kpi-sub">External: 0.0% &middot; Self-Overlap: 0.0%</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-kicker">Exact / Verbatim Copy</div>
+            <div class="kpi-val-row">
+              <span id="kpi-exact" class="kpi-num">0.0%</span>
+            </div>
+            <div class="kpi-sub">Word-for-word aligned clauses (&ge; 6 words)</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-kicker">Patchwritten / Paraphrased</div>
+            <div class="kpi-val-row">
+              <span id="kpi-para" class="kpi-num">0.0%</span>
+            </div>
+            <div class="kpi-sub">Synonym-swapped or restructured source text</div>
+          </div>
+
+          <div class="kpi-card" style="display: flex; flex-direction: column; justify-content: space-between;">
+            <div>
+              <div class="kpi-kicker">Matched Sources &amp; Export</div>
+              <div class="kpi-val-row">
+                <span id="kpi-src-count" class="kpi-num">0</span>
+                <span class="kpi-sub">distinct sources</span>
+              </div>
+            </div>
+            <div class="no-print" style="display: flex; gap: 0.45rem; margin-top: 0.5rem;">
+              <button type="button" id="btn-export-html" class="btn-secondary">Download HTML</button>
+              <button type="button" id="btn-print-pdf" class="btn-secondary">Print / Save PDF</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="split-workbench">
+          <article class="manuscript-sheet" aria-label="Annotated document">
+            <div class="sheet-head">
+              <h2 id="report-doc-title" class="sheet-title">Document</h2>
+              <div id="report-doc-meta" class="sheet-meta">Click any numbered highlight [1], [2]... to view side-by-side word comparison.</div>
+            </div>
+            <div id="annotated-body" class="annotated-prose"></div>
+          </article>
+
+          <aside class="inspector-rail">
+            <div class="surface-card no-print">
+              <h3 class="panel-heading">Side-by-Side Source Comparison</h3>
+              <div id="inspector-pane" style="font-size: 0.83rem; color: var(--ink-muted);">
+                Click any highlighted sentence in the manuscript to inspect the exact source passage, shared terms, and publication link.
+              </div>
+            </div>
+
+            <div class="surface-card">
+              <h3 class="panel-heading">Primary Matched Sources</h3>
+              <div id="matched-sources-pane" style="font-size: 0.83rem; color: var(--ink-muted);">
+                No matched sources detected.
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: REFERENCE CORPUS ==================== -->
+    <section id="view-corpus" class="view-panel" aria-labelledby="nav-corpus">
+      <div class="two-col-grid">
+        <div class="surface-card" style="display: flex; flex-direction: column; gap: 0.8rem;">
+          <h2 class="panel-heading" style="margin-bottom: 0;">Add Local Papers or Theses</h2>
+          <p style="margin: 0; font-size: 0.8rem; color: var(--ink-secondary);">
+            Index paywalled journal PDFs, `.docx` manuscripts, or past MS student theses locally in your browser storage.
+          </p>
+          <div>
+            <label for="corpus-cat" class="field-label">Collection Category</label>
+            <select id="corpus-cat" class="select-input">
+              <option value="Reference Literature">Reference Literature (External)</option>
+              <option value="Student Theses">Student Theses &amp; Drafts (External)</option>
+              <option value="My Published Papers">My Published Papers (Self-Overlap)</option>
+            </select>
+          </div>
+          <div>
+            <label for="corpus-title" class="field-label">Source Title</label>
+            <input id="corpus-title" type="text" class="text-input" placeholder="Paper or thesis title" />
+          </div>
+          <div>
+            <label for="corpus-authors" class="field-label">Authors &amp; Year (Optional)</label>
+            <input id="corpus-authors" type="text" class="text-input" placeholder="e.g., Rahman et al., 2025" />
+          </div>
+          <div>
+            <label for="corpus-file" class="field-label">Import .pdf, .docx, or .txt</label>
+            <input id="corpus-file" type="file" accept=".pdf,.docx,.txt,.md" class="text-input" />
+          </div>
+          <div>
+            <label for="corpus-text" class="field-label">Or Paste Source Text</label>
+            <textarea id="corpus-text" class="manuscript-textarea" style="min-height: 110px;" placeholder="Paste paper or thesis text..."></textarea>
+          </div>
+          <button type="button" id="btn-add-corpus" class="btn-primary">Index into Local Corpus</button>
+        </div>
+
+        <div>
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+            <h2 class="panel-heading" style="margin: 0;">Indexed Browser Corpus</h2>
+            <button type="button" id="btn-clear-corpus" class="btn-secondary">Clear All</button>
+          </div>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Title &amp; Authors</th>
+                <th>Category</th>
+                <th>Sentences</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="corpus-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: PEER BATCH CHECK ==================== -->
+    <section id="view-batch" class="view-panel" aria-labelledby="nav-batch">
+      <div class="surface-card" style="margin-bottom: 1.2rem;">
+        <h2 class="panel-heading">Batch Student Submission Cross-Comparison</h2>
+        <p style="margin: 0 0 0.9rem; font-size: 0.84rem; color: var(--ink-secondary);">
+          Select 2 or more student thesis drafts or assignments (<code>.pdf</code>, <code>.docx</code>, <code>.txt</code>) to detect copied or patchwritten passages shared between peers.
+        </p>
+        <div style="display: flex; gap: 0.85rem; align-items: center; flex-wrap: wrap;">
+          <input id="batch-files" type="file" accept=".pdf,.docx,.txt,.md" multiple class="text-input" style="max-width: 420px;" />
+          <button type="button" id="btn-run-batch" class="btn-primary" style="width: auto;">Cross-Compare Submissions</button>
+        </div>
+      </div>
+      <div id="batch-results-area" style="display: flex; flex-direction: column; gap: 1rem;"></div>
+    </section>
+
+    <!-- ==================== VIEW 4: HISTORY ==================== -->
+    <section id="view-history" class="view-panel" aria-labelledby="nav-history">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+        <h2 class="panel-heading" style="margin: 0;">Recent Browser Scan History</h2>
+        <button type="button" id="btn-clear-history" class="btn-secondary">Clear History</button>
+      </div>
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Document Title</th>
+            <th>Words</th>
+            <th>Similarity Index</th>
+            <th>Exact / Paraphrased</th>
+            <th>Sources</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="history-tbody"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    VeriScient Academic Originality &amp; Source Similarity Suite &middot; Client-side architecture powered by live NCBI PubMed, PMC Full-Text, Europe PMC, CrossRef &amp; Wikipedia APIs.
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
