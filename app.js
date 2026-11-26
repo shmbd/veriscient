@@ -1,5 +1,6 @@
 /* ==========================================================================
-   VeriScient — Production Plagiarism & Source Similarity Engine (Browser JS)
+   VeriScient — High-Throughput Academic Plagiarism & Source Similarity Engine
+   Optimized for Large Multi-Page PDFs (4 MB–50 MB+ Theses & Manuscripts)
    ========================================================================== */
 
 (() => {
@@ -26,6 +27,8 @@
   const CORPUS_KEY = "veriscient_prod_corpus_v1";
   const HISTORY_KEY = "veriscient_prod_history_v1";
   const THEME_KEY = "veriscient_prod_theme";
+  const PDF_WORKER_CDN = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+  const PREVIEW_CHAR_LIMIT = 65000;
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) =>
@@ -35,14 +38,53 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const yieldToUI = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-  // Configure PDF.js worker when loaded
-  window.addEventListener("load", () => {
-    if (window.pdfjsLib) {
-      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-        "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+  // Stem cache avoids re-stemming repeated scientific vocabulary across 50,000+ words
+  const stemCache = new Map();
+  function stem(w) {
+    w = w.toLowerCase();
+    if (w.length <= 4) return w;
+    const hit = stemCache.get(w);
+    if (hit !== undefined) return hit;
+    let out = w;
+    for (const suf of [
+      "izations","ization","ational","abilities","ability","ologies","ology",
+      "ations","ation","ments","ment","ities","ity","ances","ance","ences",
+      "ence","ingly","ings","ing","ions","ion","ates","ated","ate","ives",
+      "ive","ous","ies","ied","ers","er","ed","es","ly","s"
+    ]) {
+      if (w.endsWith(suf) && w.length - suf.length >= 4) {
+        out = w.slice(0, -suf.length);
+        break;
+      }
     }
-  });
+    if (stemCache.size > 40000) stemCache.clear();
+    stemCache.set(w, out);
+    return out;
+  }
+
+  // Same-origin Blob Web Worker loader so PDF.js runs off the main UI thread
+  let pdfWorkerReadyPromise = null;
+  async function ensurePdfWorker() {
+    if (!window.pdfjsLib) {
+      throw new Error("PDF.js is still loading—please wait 2 seconds and try again.");
+    }
+    if (pdfWorkerReadyPromise) return pdfWorkerReadyPromise;
+    pdfWorkerReadyPromise = (async () => {
+      try {
+        const res = await fetch(PDF_WORKER_CDN);
+        if (res.ok) {
+          const workerJs = await res.text();
+          const blob = new Blob([workerJs], { type: "application/javascript" });
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blob);
+          return;
+        }
+      } catch (_) {}
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDF_WORKER_CDN;
+    })();
+    return pdfWorkerReadyPromise;
+  }
 
   // ==================== THEME MANAGEMENT ====================
   function applyTheme(theme) {
@@ -72,20 +114,6 @@
       .trim();
   }
 
-  function stem(w) {
-    w = w.toLowerCase();
-    if (w.length <= 4) return w;
-    for (const suf of [
-      "izations","ization","ational","abilities","ability","ologies","ology",
-      "ations","ation","ments","ment","ities","ity","ances","ance","ences",
-      "ence","ingly","ings","ing","ions","ion","ates","ated","ate","ives",
-      "ive","ous","ies","ied","ers","er","ed","es","ly","s"
-    ]) {
-      if (w.endsWith(suf) && w.length - suf.length >= 4) return w.slice(0, -suf.length);
-    }
-    return w;
-  }
-
   function tokenizeOffsets(text) {
     const out = [];
     const re = /[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/g;
@@ -105,21 +133,58 @@
     return out;
   }
 
+  // Fast non-backtracking sentence splitter safe on 100+ page PDFs and tables
   function splitSentences(para) {
     const clean = normalizeText(para);
     if (!clean) return [];
+
+    // Guard against huge unpunctuated PDF table blocks by chunking at 3,500 chars
+    if (clean.length > 3500) {
+      const chunks = [];
+      let start = 0;
+      while (start < clean.length) {
+        let end = Math.min(start + 3500, clean.length);
+        if (end < clean.length) {
+          const boundary = clean.lastIndexOf(". ", end);
+          if (boundary > start + 800) end = boundary + 1;
+        }
+        chunks.push(...splitSentences(clean.slice(start, end)));
+        start = end;
+      }
+      return chunks;
+    }
+
     const p = clean
       .replace(/\b([A-Za-z])\.([A-Za-z])\.(?:([A-Za-z])\.)?/g, (m) => m.replace(/\./g, DOT))
-      .replace(/\b([A-Za-z]+(?:\s+al)?)\.,?/g, (m, w) => (ABBR.has(w.toLowerCase()) ? m.replace(/\./g, DOT) : m))
+      .replace(/\b([A-Za-z]{1,8}(?:\s+al)?)\.,?/g, (m, w) => (ABBR.has(w.toLowerCase()) ? m.replace(/\./g, DOT) : m))
       .replace(/\b([A-Z])\.(\s+[a-z]{3,})/g, (_, g, sp) => g + DOT + sp)
       .replace(/(\d)\.(\d)/g, (_, a, b) => a + DOT + b);
-    return p
-      .split(/(?<=[.!?]["')\]]*)\s+(?=[A-Z0-9"(\[])/)
-      .map((s) => s.replace(new RegExp(DOT, "g"), ".").trim())
-      .filter(Boolean);
+
+    const results = [];
+    let last = 0;
+    const boundaryRe = /([.!?]["')\]]*)\s+(?=[A-Z0-9"(\[])/g;
+    let m;
+    while ((m = boundaryRe.exec(p)) !== null) {
+      const cut = m.index + m[1].length;
+      const seg = p.slice(last, cut).replace(new RegExp(DOT, "g"), ".").trim();
+      if (seg) results.push(seg);
+      last = m.index + m[0].length;
+    }
+    const tail = p.slice(last).replace(new RegExp(DOT, "g"), ".").trim();
+    if (tail) results.push(tail);
+    return results;
   }
 
-  function parseDocument(rawText, excludeRefs = true, excludeQuotes = false) {
+  function isNoiseLine(t) {
+    if (!t) return true;
+    // Skip table-of-contents dot leaders ("Introduction ............ 12")
+    if (/\.{5,}\s*\d*$/.test(t)) return true;
+    // Skip standalone page numbers
+    if (/^(?:page\s*)?\d{1,4}(?:\s*of\s*\d{1,4})?$/i.test(t)) return true;
+    return false;
+  }
+
+  async function parseDocumentAsync(rawText, excludeRefs = true, excludeQuotes = false, onProgress = null) {
     const norm = normalizeText(rawText);
     const paras = norm.split(/\n\s*\n/);
     let sec = "body";
@@ -128,34 +193,45 @@
     let excludedRefs = 0;
     let sIdx = 0;
 
-    paras.forEach((rp, pIdx) => {
-      const t = rp.trim();
-      if (!t) return;
+    for (let pIdx = 0; pIdx < paras.length; pIdx++) {
+      if (pIdx > 0 && pIdx % 80 === 0) {
+        if (onProgress) onProgress(Math.round((pIdx / paras.length) * 100));
+        await yieldToUI();
+      }
+      const t = paras[pIdx].trim();
+      if (!t || isNoiseLine(t)) continue;
+
       if (t.length <= 90 && /^(?:\d+\.?\s*)?(?:references|bibliography|works\s+cited|literature\s+cited)\s*:?\s*$/i.test(t)) {
         sec = "references";
         pList.push({ index: pIdx, section: "heading", text: t });
-        return;
+        continue;
       }
+
       const isQuote = (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("\u201c") && t.endsWith("\u201d"));
       pList.push({ index: pIdx, section: isQuote ? "quote" : sec, text: t });
 
-      splitSentences(t.replace(/\s*\n\s*/g, " ")).forEach((st) => {
+      const joined = t.replace(/\s*\n\s*/g, " ");
+      const sents = splitSentences(joined);
+      for (let k = 0; k < sents.length; k++) {
+        const st = sents[k];
         if (sec === "references" && excludeRefs) {
           excludedRefs++;
-          return;
+          continue;
         }
         const sentQuote = isQuote || (st.startsWith('"') && st.endsWith('"'));
-        if (sentQuote && excludeQuotes) return;
+        if (sentQuote && excludeQuotes) continue;
         const toks = tokenizeOffsets(st);
+        if (!toks.length) continue;
         sList.push({
           index: sIdx++,
           paragraphIndex: pIdx,
           section: sentQuote ? "quote" : sec,
           text: st,
+          toks,
           wordCount: toks.length
         });
-      });
-    });
+      }
+    }
 
     return {
       paragraphs: pList,
@@ -165,52 +241,88 @@
     };
   }
 
-  // ==================== DOCUMENT FILE EXTRACTORS (.PDF, .DOCX, .TXT) ====================
-  async function extractUploadedFile(file) {
+  // ==================== ASYNC DOCUMENT FILE EXTRACTORS (.PDF, .DOCX, .TXT) ====================
+  async function extractUploadedFile(file, onStatus) {
     const name = file.name.toLowerCase();
     if (name.endsWith(".txt") || name.endsWith(".md") || name.endsWith(".csv")) {
       return await file.text();
     }
     if (name.endsWith(".docx")) {
+      if (onStatus) onStatus(`Extracting ${file.name}...`);
+      await yieldToUI();
       return await extractDocx(await file.arrayBuffer());
     }
     if (name.endsWith(".pdf")) {
-      return await extractPdf(await file.arrayBuffer());
+      return await extractPdf(await file.arrayBuffer(), onStatus);
     }
     throw new Error("Unsupported file format. Supported: .pdf, .docx, .txt, .md");
   }
 
-  async function extractPdf(arrayBuffer) {
-    if (!window.pdfjsLib) {
-      throw new Error("PDF.js library is still loading—please wait a moment and try again, or upload .docx / .txt.");
-    }
-    const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-    const pages = [];
-    for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
-      const page = await pdf.getPage(pageNum);
-      const content = await page.getTextContent();
-      let lastY = null;
-      const lines = [];
-      let currentLine = [];
+  async function extractPdf(arrayBuffer, onStatus) {
+    await ensurePdfWorker();
+    const loadingTask = window.pdfjsLib.getDocument({
+      data: new Uint8Array(arrayBuffer),
+      disableFontFace: true,
+      useSystemFonts: true,
+      isEvalSupported: false,
+      stopAtErrors: false
+    });
 
-      for (const item of content.items) {
-        const str = item.str || "";
-        if (!str.trim() && !currentLine.length) continue;
-        const y = item.transform ? Math.round(item.transform[5]) : 0;
-        if (lastY !== null && Math.abs(y - lastY) > 8) {
-          lines.push(currentLine.join(" ").replace(/\s+/g, " ").trim());
-          if (Math.abs(y - lastY) > 18) lines.push(""); // paragraph gap
-          currentLine = [];
+    const pdf = await loadingTask.promise;
+    const totalPages = pdf.numPages;
+    const pages = [];
+
+    try {
+      for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+        if (onStatus) {
+          onStatus(`Reading PDF page ${pageNum} of ${totalPages}...`);
         }
-        currentLine.push(str);
-        lastY = y;
+        // Yield on every page so heavy vector-graphic / genome-plot pages never freeze the browser
+        await yieldToUI();
+
+        const page = await pdf.getPage(pageNum);
+        const content = await page.getTextContent({ normalizeWhitespace: true });
+        let lastY = null;
+        const lines = [];
+        let currentLine = [];
+
+        const items = content.items || [];
+        // Dense two-column journal pages have ~800-1,800 items; >6,000 items on 1 page indicates vector plot/genome map labels
+        const itemLimit = Math.min(items.length, 6000);
+        for (let idx = 0; idx < itemLimit; idx++) {
+          if (idx > 0 && idx % 2000 === 0) await yieldToUI();
+          const item = items[idx];
+          const str = item.str || "";
+          if (!str.trim() && !currentLine.length) continue;
+          // Skip isolated 1-2 digit axis ticks when vector item count is huge
+          if (items.length > 3500 && str.trim().length <= 3 && !/[A-Za-z]{2,}/.test(str)) continue;
+
+          const y = item.transform ? Math.round(item.transform[5]) : 0;
+          if (lastY !== null && Math.abs(y - lastY) > 8) {
+            const lineTxt = currentLine.join(" ").replace(/\s+/g, " ").trim();
+            if (lineTxt && !isNoiseLine(lineTxt)) lines.push(lineTxt);
+            if (Math.abs(y - lastY) > 18) lines.push("");
+            currentLine = [];
+          }
+          currentLine.push(str);
+          lastY = y;
+        }
+
+        if (currentLine.length) {
+          const lineTxt = currentLine.join(" ").replace(/\s+/g, " ").trim();
+          if (lineTxt && !isNoiseLine(lineTxt)) lines.push(lineTxt);
+        }
+
+        pages.push(lines.join("\n").replace(/(\w)-\n([a-z])/g, "$1$2"));
+        page.cleanup();
       }
-      if (currentLine.length) lines.push(currentLine.join(" ").replace(/\s+/g, " ").trim());
-      pages.push(lines.join("\n").replace(/(\w)-\n([a-z])/g, "$1$2"));
+    } finally {
+      try { await pdf.destroy(); } catch (_) {}
     }
+
     const full = pages.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
-    if (full.split(/\s+/).filter(Boolean).length < 5) {
-      throw new Error("No selectable text found in this PDF (it may be a scanned image PDF).");
+    if (!/[A-Za-z]{3,}/.test(full)) {
+      throw new Error("No selectable text found in this PDF (it may be a scanned image-only PDF).");
     }
     return full;
   }
@@ -248,22 +360,79 @@
     throw new Error("Could not parse word/document.xml from .docx file.");
   }
 
-  // ==================== ALIGNMENT & PARAPHRASE ENGINE ====================
-  function alignPair(qText, sText, minWords = 6) {
-    const qt = tokenizeOffsets(qText);
-    const st = tokenizeOffsets(sText);
-    if (qt.length < minWords || st.length < minWords) return null;
-
+  // ==================== PRE-TOKENIZED INVERTED-INDEX ALIGNER ====================
+  function prepareCandidate(rawCand) {
+    const toks = rawCand.toks || tokenizeOffsets(rawCand.text);
     const bg = new Map();
-    for (let j = 0; j < st.length - 1; j++) {
-      if (st[j].stop && st[j + 1].stop) continue;
-      const k = `${st[j].stem}|${st[j + 1].stem}`;
-      if (!bg.has(k)) bg.set(k, []);
-      bg.get(k).push(j);
+    for (let j = 0; j < toks.length - 1; j++) {
+      if (toks[j].stop && toks[j + 1].stop) continue;
+      const k = `${toks[j].stem}|${toks[j + 1].stem}`;
+      let arr = bg.get(k);
+      if (!arr) {
+        arr = [];
+        bg.set(k, arr);
+      }
+      if (arr.length < 8) arr.push(j);
     }
 
-    const cov = new Array(qt.length).fill(false);
-    const ex = new Array(qt.length).fill(false);
+    const stems = [];
+    const seenStems = new Set();
+    for (let j = 0; j < toks.length; j++) {
+      const t = toks[j];
+      if (!t.stop && t.stem.length >= 4 && !seenStems.has(t.stem)) {
+        seenStems.add(t.stem);
+        stems.push(t.stem);
+      }
+    }
+
+    return {
+      ...rawCand,
+      toks,
+      bg,
+      stems,
+      stemCount: stems.length
+    };
+  }
+
+  function buildInvertedCandidateIndex(rawPool) {
+    const pool = new Array(rawPool.length);
+    const bigramInverted = new Map();
+    const stemInverted = new Map();
+
+    for (let idx = 0; idx < rawPool.length; idx++) {
+      const c = prepareCandidate(rawPool[idx]);
+      pool[idx] = c;
+
+      for (const k of c.bg.keys()) {
+        let list = bigramInverted.get(k);
+        if (!list) {
+          list = [];
+          bigramInverted.set(k, list);
+        }
+        list.push(idx);
+      }
+
+      for (let s = 0; s < c.stems.length; s++) {
+        const st = c.stems[s];
+        let list = stemInverted.get(st);
+        if (!list) {
+          list = [];
+          stemInverted.set(st, list);
+        }
+        list.push(idx);
+      }
+    }
+
+    return { pool, bigramInverted, stemInverted };
+  }
+
+  function alignPrepared(qText, qt, cand, minWords = 6) {
+    const st = cand.toks;
+    if (qt.length < minWords || st.length < minWords) return null;
+
+    const bg = cand.bg;
+    const cov = new Uint8Array(qt.length);
+    const ex = new Uint8Array(qt.length);
     let spans = [];
     let i = 0;
 
@@ -272,13 +441,13 @@
       const js = bg.get(`${qt[i].stem}|${qt[i + 1].stem}`);
       if (!js) { i++; continue; }
 
-      let bestPos = [];
-      let bestEx = [];
+      let bestPos = null;
+      let bestEx = null;
       let bestEnd = i;
 
-      for (const j0 of js.slice(0, 8)) {
+      for (let idx = 0; idx < js.length; idx++) {
         let qi = i;
-        let sj = j0;
+        let sj = js[idx];
         let misses = 0;
         const mp = [];
         const ep = [];
@@ -302,15 +471,22 @@
           }
         }
 
-        const cHits = mp.filter((p) => !qt[p].stop).length;
-        if (mp.length >= minWords && cHits >= 3 && mp.length > bestPos.length) {
-          bestPos = mp; bestEx = ep; bestEnd = mp[mp.length - 1];
+        if (mp.length >= minWords && (!bestPos || mp.length > bestPos.length)) {
+          let cHits = 0;
+          for (let p = 0; p < mp.length; p++) {
+            if (!qt[mp[p]].stop) cHits++;
+          }
+          if (cHits >= 3) {
+            bestPos = mp;
+            bestEx = ep;
+            bestEnd = mp[mp.length - 1];
+          }
         }
       }
 
-      if (bestPos.length >= minWords) {
-        bestPos.forEach((p) => { cov[p] = true; });
-        bestEx.forEach((p) => { ex[p] = true; });
+      if (bestPos && bestPos.length >= minWords) {
+        for (let p = 0; p < bestPos.length; p++) cov[bestPos[p]] = 1;
+        for (let p = 0; p < bestEx.length; p++) ex[bestEx[p]] = 1;
         spans.push({ char_start: qt[bestPos[0]].start, char_end: qt[bestPos[bestPos.length - 1]].end });
         i = bestEnd + 1;
       } else {
@@ -318,61 +494,75 @@
       }
     }
 
-    let tot = cov.filter(Boolean).length;
+    let tot = 0;
+    let totEx = 0;
+    for (let k = 0; k < qt.length; k++) {
+      if (cov[k]) tot++;
+      if (ex[k]) totEx++;
+    }
     if (tot < minWords) return null;
-    const totEx = ex.filter(Boolean).length;
-    let coverage = tot / qt.length;
 
+    let coverage = tot / qt.length;
     if (coverage >= 0.86 && totEx / tot >= 0.78) {
       tot = qt.length;
       coverage = 1.0;
       spans = [{ char_start: 0, char_end: qText.length }];
     }
 
-    const terms = Array.from(new Set(qt.filter((t, idx) => cov[idx] && !t.stop && t.norm.length >= 4).map((t) => t.norm)));
+    const termSet = new Set();
+    for (let k = 0; k < qt.length; k++) {
+      if (cov[k] && !qt[k].stop && qt[k].norm.length >= 4) termSet.add(qt[k].norm);
+    }
+
     return {
       matchType: totEx / Math.max(tot, 1) >= 0.76 && totEx >= minWords ? "exact" : "patchwritten",
       matchedWords: tot,
       similarity: Math.min(1.0, coverage),
       spans,
-      terms
+      terms: Array.from(termSet)
     };
   }
 
-  function paraphraseScore(qText, sText) {
-    const qStems = tokenizeOffsets(qText).filter((t) => !t.stop && t.stem.length >= 4);
-    const sStems = new Set(tokenizeOffsets(sText).filter((t) => !t.stop && t.stem.length >= 4).map((t) => t.stem));
-    if (qStems.length < 4 || sStems.size < 4) return null;
-    const hits = qStems.filter((t) => sStems.has(t.stem));
-    const sharedStems = new Set(hits.map((t) => t.stem));
-    if (sharedStems.size < 5) return null;
-    const union = new Set([...qStems.map((t) => t.stem), ...sStems]);
-    const score = 0.58 * (sharedStems.size / qStems.length) + 0.42 * (sharedStems.size / union.size);
-    if (score >= 0.55) {
-      return { matchType: "paraphrased", similarity: score, terms: Array.from(new Set(hits.map((t) => t.norm))) };
-    }
-    return null;
-  }
-
-  // ==================== LIVE 5-DATABASE RETRIEVER ====================
+  // ==================== DISTRIBUTED SEARCH PLAN FOR SHORT & LONG DOCUMENTS ====================
   function buildSearchPlan(sentences) {
+    const eligible = sentences.filter((s) => {
+      if (s.wordCount < 7) return false;
+      if (/@|http|doi\.org|copyright|all rights reserved/i.test(s.text)) return false;
+      return true;
+    });
+
+    const maxSample = 80;
+    let sampled = eligible;
+    if (eligible.length > maxSample) {
+      sampled = [];
+      const step = eligible.length / maxSample;
+      for (let i = 0; i < maxSample; i++) {
+        sampled.push(eligible[Math.floor(i * step)]);
+      }
+    }
+
     const phrases = [];
     const seenP = new Set();
     const scored = [];
     const seenK = new Set();
 
-    sentences.forEach((s) => {
-      if (s.wordCount < 6) return;
+    const phraseStep = Math.max(1, Math.floor(sampled.length / 6));
+    for (let idx = 0; idx < sampled.length && phrases.length < 5; idx += phraseStep) {
+      const words = sampled[idx].text.match(/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/g) || [];
+      if (words.length >= 6) {
+        const p1 = words.slice(0, 6).join(" ");
+        if (!seenP.has(p1.toLowerCase())) {
+          seenP.add(p1.toLowerCase());
+          phrases.push(p1);
+        }
+      }
+    }
+
+    sampled.forEach((s) => {
       const words = s.text.match(/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/g) || [];
       if (words.length < 6) return;
-
-      const p1 = words.slice(0, 6).join(" ");
-      if (!seenP.has(p1.toLowerCase())) {
-        seenP.add(p1.toLowerCase());
-        phrases.push(p1);
-      }
-
-      const content = words.filter((w) => w.length >= 4 && !GENERIC.has(w.toLowerCase()));
+      const content = words.filter((w) => w.length >= 4 && !GENERIC.has(w.toLowerCase()) && !STOP.has(w.toLowerCase()));
+      if (content.length < 3) return;
       const entities = (s.text.slice(1).match(/\b[A-Z][A-Za-z0-9\-]{2,}\b/g) || []).length;
       const sc = content.filter((w) => w.length >= 7).length * 1.4 + entities * 1.8 + Math.min(words.length, 25) * 0.12;
       const kk = content.slice(0, 3).join(" ").toLowerCase();
@@ -382,14 +572,13 @@
         scored.push({
           sc,
           keywords: content.slice(0, 6).join(" "),
-          natural: words.slice(0, 10).join(" "),
-          phrase: p1
+          natural: words.slice(0, 10).join(" ")
         });
       }
     });
 
     scored.sort((a, b) => b.sc - a.sc);
-    return { phrases: phrases.slice(0, 5), topQueries: scored.slice(0, 4) };
+    return { phrases: phrases.slice(0, 5), topQueries: scored.slice(0, 5) };
   }
 
   function stripHtml(s) {
@@ -475,7 +664,7 @@
                       title: `Wikipedia — ${pg.title}`,
                       authors: "Wikipedia Contributors",
                       url: `https://en.wikipedia.org/wiki/${encodeURIComponent(pg.title.replace(/ /g, "_"))}`,
-                      text: pg.extract.slice(0, 45000)
+                      text: pg.extract.slice(0, 40000)
                     });
                   }
                 });
@@ -489,7 +678,7 @@
     await Promise.all(parallel);
     if (signal.aborted) throw new Error("Scan cancelled.");
 
-    onStep(56, "Searching NCBI PubMed (37M abstracts)...");
+    onStep(54, "Searching NCBI PubMed (37M abstracts)...");
     const pmids = new Set();
     for (const q of plan.topQueries.slice(0, 3)) {
       if (signal.aborted) throw new Error("Scan cancelled.");
@@ -538,7 +727,7 @@
       } catch (_) {}
     }
 
-    onStep(76, "Searching PubMed Central Full-Text (10.5M articles)...");
+    onStep(74, "Searching PubMed Central Full-Text (10.5M articles)...");
     const pmcids = new Set();
     for (const ph of plan.phrases.slice(0, 4)) {
       if (signal.aborted) throw new Error("Scan cancelled.");
@@ -602,14 +791,35 @@
     return { works: deduped, byDb };
   }
 
-  // ==================== APP STATE & STORAGE ====================
+  // ==================== APP STATE & LARGE-DOCUMENT MEMORY BUFFER ====================
   let corpus = [];
   let history = [];
   try { corpus = JSON.parse(localStorage.getItem(CORPUS_KEY) || "[]"); } catch (_) {}
   try { history = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"); } catch (_) {}
 
   let currentReport = null;
+  let sentenceByIdx = new Map();
+  let activeSelectedSpan = null;
   let activeAbort = null;
+
+  let fullImportedText = null;
+  let fullImportedWordCount = 0;
+
+  function countWordsFast(str) {
+    let count = 0;
+    let inWord = false;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      const ws = c === 32 || c === 10 || c === 9 || c === 13;
+      if (!ws && !inWord) {
+        inWord = true;
+        count++;
+      } else if (ws) {
+        inWord = false;
+      }
+    }
+    return count;
+  }
 
   function persistCorpus() {
     try { localStorage.setItem(CORPUS_KEY, JSON.stringify(corpus)); } catch (_) {}
@@ -617,11 +827,25 @@
   }
 
   function persistHistory() {
-    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(history.slice(0, 20))); } catch (_) {}
+    try {
+      const compact = history.slice(0, 15).map((h) => {
+        if ((h.parsed?.sentences?.length || 0) <= 350) return h;
+        return {
+          ...h,
+          isCompactSummary: true,
+          parsed: {
+            bodyWords: h.parsed.bodyWords,
+            excludedRefs: h.parsed.excludedRefs,
+            paragraphs: h.parsed.paragraphs.slice(0, 180),
+            sentences: h.parsed.sentences.slice(0, 350).map(({ toks, ...rest }) => rest)
+          }
+        };
+      });
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(compact));
+    } catch (_) {}
     renderHistoryTable();
   }
 
-  // Navigation
   document.querySelectorAll(".nav-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".nav-tab").forEach((b) => b.classList.remove("active"));
@@ -631,19 +855,26 @@
     });
   });
 
-  // Word counter
+  $("doc-text").spellcheck = false;
+
   function updateWordCount() {
-    const words = $("doc-text").value.trim().split(/\s+/).filter(Boolean).length;
+    const words = fullImportedText !== null ? fullImportedWordCount : countWordsFast($("doc-text").value);
     $("live-word-count").textContent = `${words.toLocaleString()} words`;
   }
-  $("doc-text").addEventListener("input", updateWordCount);
 
-  // Sample & Clear
+  $("doc-text").addEventListener("input", () => {
+    fullImportedText = null;
+    fullImportedWordCount = 0;
+    updateWordCount();
+  });
+
   const DEMO_TEXT = `Probiotics are beneficial live microorganisms that may provide secure management of several diseases, such as diarrhea. The current research aims to assess the antidiarrheal activity of potential probiotics by utilizing in vitro and in vivo approaches. Bacterial strains were isolated from dairy products and screened for probiotic characterization, with four strains, viz., Weissella confusa (ProY 5.1), Enterococcus lactis (ProY 5.3), Leuconostoc lactis (RM 2.1), and Bacillus subtilis (ProY 11.3), selected based on in vitro approaches.
 
 In addition, our proposed follow-up investigation at the National Institute of Biotechnology will apply targeted LC-MS metabolomics under strict anaerobic co-culture conditions to characterize how these isolates transform dietary plant glycosides.`;
 
   $("btn-demo-published").addEventListener("click", () => {
+    fullImportedText = null;
+    fullImportedWordCount = 0;
     $("doc-title").value = "Probiotic Antidiarrheal & Metabolomics Draft";
     $("doc-text").value = DEMO_TEXT;
     $("uploaded-filename").textContent = "";
@@ -651,6 +882,8 @@ In addition, our proposed follow-up investigation at the National Institute of B
   });
 
   $("btn-clear-form").addEventListener("click", () => {
+    fullImportedText = null;
+    fullImportedWordCount = 0;
     $("doc-title").value = "";
     $("doc-text").value = "";
     $("file-upload").value = "";
@@ -659,7 +892,6 @@ In addition, our proposed follow-up investigation at the National Institute of B
     updateWordCount();
   });
 
-  // File upload & drag-drop
   const dz = $("file-dropzone");
   dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
   dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
@@ -675,18 +907,41 @@ In addition, our proposed follow-up investigation at the National Institute of B
   });
 
   async function loadDraftFile(file) {
+    const submitBtn = $("btn-submit-check");
     try {
-      $("uploaded-filename").textContent = `Reading ${file.name}...`;
-      const txt = await extractUploadedFile(file);
-      $("doc-text").value = txt;
+      submitBtn.disabled = true;
+      $("uploaded-filename").textContent = `Opening ${file.name}...`;
+      await yieldToUI();
+
+      const txt = await extractUploadedFile(file, (statusMsg) => {
+        $("uploaded-filename").textContent = statusMsg;
+      });
+
+      const totalWords = countWordsFast(txt);
+      if (txt.length > PREVIEW_CHAR_LIMIT) {
+        fullImportedText = txt;
+        fullImportedWordCount = totalWords;
+        $("doc-text").value =
+          txt.slice(0, PREVIEW_CHAR_LIMIT) +
+          `\n\n[... Editor preview capped at ${PREVIEW_CHAR_LIMIT.toLocaleString()} characters for smooth browser scrolling. All ${totalWords.toLocaleString()} words from "${file.name}" are loaded in memory and will be analyzed in full when you click Run Plagiarism & Similarity Scan ...]`;
+      } else {
+        fullImportedText = null;
+        fullImportedWordCount = 0;
+        $("doc-text").value = txt;
+      }
+
       if (!$("doc-title").value.trim()) {
         $("doc-title").value = file.name.replace(/\.[^.]+$/, "");
       }
-      $("uploaded-filename").textContent = `Loaded: ${file.name}`;
+      $("uploaded-filename").textContent = `Ready: ${file.name} (${totalWords.toLocaleString()} words)`;
       updateWordCount();
     } catch (err) {
+      fullImportedText = null;
+      fullImportedWordCount = 0;
       $("uploaded-filename").textContent = "";
-      alert(err.message);
+      alert(err.message || "Could not extract text from file.");
+    } finally {
+      submitBtn.disabled = false;
     }
   }
 
@@ -694,16 +949,24 @@ In addition, our proposed follow-up investigation at the National Institute of B
     if (activeAbort) activeAbort.abort();
   });
 
-  // ==================== RUN PLAGIARISM SCAN ====================
+  $("annotated-body").addEventListener("click", (e) => {
+    const span = e.target.closest(".sent-unit");
+    if (!span) return;
+    const idx = Number(span.dataset.sidx);
+    if (!Number.isNaN(idx)) inspectSentence(idx, span);
+  });
+
+  // ==================== RUN PLAGIARISM SCAN (ASYNC & INVERTED-INDEX ACCELERATED) ====================
   $("check-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const raw = $("doc-text").value.trim();
-    if (raw.split(/\s+/).filter(Boolean).length < 8) {
+    const raw = (fullImportedText !== null ? fullImportedText : $("doc-text").value).trim();
+    if (countWordsFast(raw) < 8) {
       alert("Please enter at least 8 words or import a .pdf / .docx / .txt file.");
       return;
     }
 
     activeAbort = new AbortController();
+    const signal = activeAbort.signal;
     const btn = $("btn-submit-check");
     const progWrap = $("scan-progress");
     const fill = $("progress-bar-fill");
@@ -716,22 +979,26 @@ In addition, our proposed follow-up investigation at the National Institute of B
 
     btn.disabled = true;
     progWrap.classList.add("active");
-    setStep(12, "Parsing sentences & stripping bibliography...");
+    setStep(8, "Parsing manuscript sentences & stripping bibliography...");
+    await yieldToUI();
 
     const t0 = performance.now();
     try {
-      const parsed = parseDocument(
+      const parsed = await parseDocumentAsync(
         raw,
         $("chk-excl-refs").checked,
-        $("chk-excl-quotes").checked
+        $("chk-excl-quotes").checked,
+        (subPct) => setStep(8 + Math.round(subPct * 0.14), `Tokenizing manuscript (${subPct}%)...`)
       );
+      if (signal.aborted) throw new Error("Scan cancelled.");
+
       const minW = $("chk-excl-small").checked ? 9 : 6;
       const surname = $("author-surname").value.trim().toLowerCase();
 
-      const candidatePool = [];
+      const rawCandidatePool = [];
       corpus.forEach((doc) => {
         doc.sents.forEach((st) => {
-          candidatePool.push({
+          rawCandidatePool.push({
             db: `Local (${doc.category})`,
             cat: doc.category,
             title: doc.title,
@@ -745,14 +1012,20 @@ In addition, our proposed follow-up investigation at the National Institute of B
       let onlineWorksCount = 0;
       let dbSummary = {};
       if ($("chk-online").checked) {
-        const { works, byDb } = await queryOnlineDatabases(parsed.sentences, activeAbort.signal, setStep);
+        const { works, byDb } = await queryOnlineDatabases(parsed.sentences, signal, setStep);
         onlineWorksCount = works.length;
         dbSummary = byDb;
-        works.forEach((w) => {
-          w.text.split(/\n+/).forEach((para) => {
-            splitSentences(para).forEach((st) => {
-              if (st.split(/\s+/).length >= 5) {
-                candidatePool.push({
+
+        for (let wIdx = 0; wIdx < works.length; wIdx++) {
+          if (wIdx > 0 && wIdx % 12 === 0) await yieldToUI();
+          const w = works[wIdx];
+          const paras = w.text.split(/\n+/);
+          for (let pIdx = 0; pIdx < paras.length; pIdx++) {
+            const sents = splitSentences(paras[pIdx]);
+            for (let sIdx = 0; sIdx < sents.length; sIdx++) {
+              const st = sents[sIdx];
+              if (countWordsFast(st) >= 5) {
+                rawCandidatePool.push({
                   db: w.db,
                   cat: "online",
                   title: w.title,
@@ -761,24 +1034,52 @@ In addition, our proposed follow-up investigation at the National Institute of B
                   text: st
                 });
               }
-            });
-          });
-        });
+            }
+          }
+        }
       }
 
-      setStep(90, `Aligning word spans against ${candidatePool.length.toLocaleString()} source sentences...`);
-      await sleep(15);
+      if (signal.aborted) throw new Error("Scan cancelled.");
+      setStep(86, `Indexing ${rawCandidatePool.length.toLocaleString()} candidate sentences...`);
+      await yieldToUI();
+
+      const { pool, bigramInverted, stemInverted } = buildInvertedCandidateIndex(rawCandidatePool);
+      const stemHitsScratch = new Uint16Array(pool.length);
+      const touchedStems = [];
+      const bigramCandSet = new Set();
 
       const matches = {};
       const srcAgg = new Map();
+      const totalSents = parsed.sentences.length;
 
-      parsed.sentences.forEach((s) => {
-        if (s.wordCount < minW) return;
+      for (let sPos = 0; sPos < totalSents; sPos++) {
+        if (sPos > 0 && sPos % 45 === 0) {
+          if (signal.aborted) throw new Error("Scan cancelled.");
+          const pct = 87 + Math.round((sPos / Math.max(totalSents, 1)) * 11);
+          setStep(pct, `Aligning sentence ${sPos.toLocaleString()} of ${totalSents.toLocaleString()}...`);
+          await yieldToUI();
+        }
+
+        const s = parsed.sentences[sPos];
+        if (s.wordCount < minW) continue;
+        const qt = s.toks || tokenizeOffsets(s.text);
+        if (qt.length < minW) continue;
+
+        bigramCandSet.clear();
+        for (let i = 0; i < qt.length - 1; i++) {
+          if (qt[i].stop && qt[i + 1].stop) continue;
+          const list = bigramInverted.get(`${qt[i].stem}|${qt[i + 1].stem}`);
+          if (list) {
+            for (let k = 0; k < list.length; k++) bigramCandSet.add(list[k]);
+          }
+        }
+
         let best = null;
         let bestSc = 0;
 
-        for (const cand of candidatePool) {
-          const al = alignPair(s.text, cand.text, minW);
+        for (const cIdx of bigramCandSet) {
+          const cand = pool[cIdx];
+          const al = alignPrepared(s.text, qt, cand, minW);
           if (al) {
             const sc = al.similarity + (al.matchType === "exact" ? 0.12 : 0.04);
             if (sc > bestSc) {
@@ -798,28 +1099,64 @@ In addition, our proposed follow-up investigation at the National Institute of B
                 url: cand.url,
                 matchedText: cand.text
               };
+              if (al.similarity >= 0.99 && al.matchType === "exact") break;
             }
-            continue;
+          }
+        }
+
+        if (!best || bestSc < 0.72) {
+          const qContentToks = [];
+          const qUniqueStems = new Set();
+          for (let i = 0; i < qt.length; i++) {
+            if (!qt[i].stop && qt[i].stem.length >= 4) {
+              qContentToks.push(qt[i]);
+              qUniqueStems.add(qt[i].stem);
+            }
           }
 
-          const ps = paraphraseScore(s.text, cand.text);
-          if (ps && ps.similarity > bestSc) {
-            bestSc = ps.similarity;
-            const isSelf =
-              cand.cat === "My Published Papers" ||
-              (surname.length >= 3 && cand.authors.toLowerCase().includes(surname));
-            best = {
-              matchType: isSelf ? "self" : "paraphrased",
-              matchedWords: Math.max(minW, Math.round(s.wordCount * 0.8)),
-              similarity: ps.similarity,
-              spans: [{ char_start: 0, char_end: s.text.length }],
-              terms: ps.terms,
-              db: cand.db,
-              title: cand.title,
-              authors: cand.authors,
-              url: cand.url,
-              matchedText: cand.text
-            };
+          if (qUniqueStems.size >= 5) {
+            touchedStems.length = 0;
+            for (const st of qUniqueStems) {
+              const list = stemInverted.get(st);
+              if (list) {
+                for (let k = 0; k < list.length; k++) {
+                  const cIdx = list[k];
+                  if (stemHitsScratch[cIdx] === 0) touchedStems.push(cIdx);
+                  stemHitsScratch[cIdx]++;
+                }
+              }
+            }
+
+            for (let k = 0; k < touchedStems.length; k++) {
+              const cIdx = touchedStems[k];
+              const sharedCount = stemHitsScratch[cIdx];
+              stemHitsScratch[cIdx] = 0;
+              if (sharedCount < 5) continue;
+
+              const cand = pool[cIdx];
+              const unionSize = qUniqueStems.size + cand.stemCount - sharedCount;
+              const score = 0.58 * (sharedCount / qContentToks.length) + 0.42 * (sharedCount / Math.max(unionSize, 1));
+              if (score >= 0.55 && score > bestSc) {
+                bestSc = score;
+                const candStemSet = new Set(cand.stems);
+                const terms = Array.from(new Set(qContentToks.filter((t) => candStemSet.has(t.stem)).map((t) => t.norm)));
+                const isSelf =
+                  cand.cat === "My Published Papers" ||
+                  (surname.length >= 3 && cand.authors.toLowerCase().includes(surname));
+                best = {
+                  matchType: isSelf ? "self" : "paraphrased",
+                  matchedWords: Math.max(minW, Math.round(s.wordCount * 0.8)),
+                  similarity: score,
+                  spans: [{ char_start: 0, char_end: s.text.length }],
+                  terms,
+                  db: cand.db,
+                  title: cand.title,
+                  authors: cand.authors,
+                  url: cand.url,
+                  matchedText: cand.text
+                };
+              }
+            }
           }
         }
 
@@ -831,7 +1168,9 @@ In addition, our proposed follow-up investigation at the National Institute of B
           }
           srcAgg.get(sk).words += best.matchedWords;
         }
-      });
+      }
+
+      parsed.sentences.forEach((s) => { delete s.toks; });
 
       const denom = Math.max(parsed.bodyWords, 1);
       const sources = Array.from(srcAgg.values())
@@ -866,7 +1205,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
         sources,
         onlineWorksCount,
         dbSummary,
-        totalCandidates: candidatePool.length,
+        totalCandidates: pool.length,
         elapsed,
         overallPct: +(Math.min(1, (exW + paW + seW) / denom) * 100).toFixed(1),
         extPct: +(Math.min(1, (exW + paW) / denom) * 100).toFixed(1),
@@ -878,8 +1217,10 @@ In addition, our proposed follow-up investigation at the National Institute of B
       currentReport = report;
       history.unshift(report);
       persistHistory();
+      setStep(99, "Rendering annotated manuscript...");
+      await yieldToUI();
+      await renderReport(report);
       setStep(100, "Complete");
-      renderReport(report);
     } catch (err) {
       if (err.message !== "Scan cancelled.") {
         alert(err.message || "Error running similarity scan.");
@@ -891,9 +1232,12 @@ In addition, our proposed follow-up investigation at the National Institute of B
     }
   });
 
-  // ==================== RENDER SIMILARITY REPORT ====================
-  function renderReport(r) {
+  // ==================== FAST BATCHED REPORT RENDERER ====================
+  async function renderReport(r) {
     $("results-section").classList.add("visible");
+    activeSelectedSpan = null;
+    sentenceByIdx = new Map();
+    r.parsed.sentences.forEach((s) => sentenceByIdx.set(s.index, s));
 
     const dbText = Object.entries(r.dbSummary || {})
       .map(([k, v]) => `${k}: ${v}`)
@@ -901,7 +1245,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
 
     $("coverage-banner").innerHTML = `
       <span>
-        <strong>Search Coverage Verified:</strong> Analyzed <strong>${r.parsed.bodyWords}</strong> words against
+        <strong>Search Coverage Verified:</strong> Analyzed <strong>${r.parsed.bodyWords.toLocaleString()}</strong> words against
         <strong>${r.totalCandidates.toLocaleString()}</strong> source sentences
         (${r.onlineWorksCount} online records${dbText ? " — " + esc(dbText) : ""}, ${corpus.length} local corpus docs)
       </span>
@@ -928,7 +1272,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
 
     $("report-doc-title").textContent = r.title;
     const refNote = r.parsed.excludedRefs ? ` · ${r.parsed.excludedRefs} bibliography items excluded` : "";
-    $("report-doc-meta").textContent = `${r.parsed.bodyWords} body words analyzed${refNote} · Click any numbered highlight [1], [2]... to compare side-by-side`;
+    $("report-doc-meta").textContent = `${r.parsed.bodyWords.toLocaleString()} body words analyzed${refNote} · Click any numbered highlight [1], [2]... to compare side-by-side`;
 
     const body = $("annotated-body");
     body.innerHTML = "";
@@ -938,40 +1282,44 @@ In addition, our proposed follow-up investigation at the National Institute of B
       byP.get(s.paragraphIndex).push(s);
     });
 
-    r.parsed.paragraphs.forEach((p) => {
-      if (p.section === "heading") return;
+    const frag = document.createDocumentFragment();
+    const paras = r.parsed.paragraphs;
+    for (let pIdx = 0; pIdx < paras.length; pIdx++) {
+      if (pIdx > 0 && pIdx % 120 === 0) {
+        body.appendChild(frag);
+        await yieldToUI();
+      }
+      const p = paras[pIdx];
+      if (p.section === "heading") continue;
       const sents = byP.get(p.index) || [];
-      if (!sents.length) return;
+      if (!sents.length) continue;
 
       const pEl = document.createElement("p");
-      sents.forEach((s, idx) => {
-        const sp = document.createElement("span");
-        sp.className = "sent-unit";
-        sp.dataset.sidx = s.index;
+      const htmlParts = [];
+      for (let idx = 0; idx < sents.length; idx++) {
+        const s = sents[idx];
         const m = r.matches[s.index];
-
         if (!m) {
-          sp.textContent = s.text;
+          htmlParts.push(`<span class="sent-unit" data-sidx="${s.index}">${esc(s.text)}</span>`);
         } else {
           const cIdx = ((m.num - 1) % 6) + 1;
           let h = "";
           let cur = 0;
-          m.spans.forEach((sl, k) => {
+          for (let k = 0; k < m.spans.length; k++) {
+            const sl = m.spans[k];
             if (sl.char_start > cur) h += esc(s.text.slice(cur, sl.char_start));
             const b = k === 0 ? `<span class="src-badge src-b${cIdx}">[${m.num}]</span>` : "";
             h += `<span class="src-hl src-c${cIdx}">${b}${esc(s.text.slice(sl.char_start, sl.char_end))}</span>`;
             cur = sl.char_end;
-          });
+          }
           if (cur < s.text.length) h += esc(s.text.slice(cur));
-          sp.innerHTML = h;
+          htmlParts.push(`<span class="sent-unit" data-sidx="${s.index}">${h}</span>`);
         }
-
-        sp.addEventListener("click", () => inspectSentence(s.index));
-        pEl.appendChild(sp);
-        if (idx < sents.length - 1) pEl.appendChild(document.createTextNode(" "));
-      });
-      body.appendChild(pEl);
-    });
+      }
+      pEl.innerHTML = htmlParts.join(" ");
+      frag.appendChild(pEl);
+    }
+    body.appendChild(frag);
 
     const srcPane = $("matched-sources-pane");
     if (!r.sources.length) {
@@ -988,7 +1336,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
               <div>
                 <div><span class="src-badge src-b${cIdx}">[${src.num}]</span> ${titleHtml}</div>
                 <div style="font-size: 0.74rem; color: var(--ink-muted); margin-top: 0.18rem;">
-                  ${esc(src.db)}${src.authors ? " · " + esc(src.authors) : ""} · ${src.words} matched words
+                  ${esc(src.db)}${src.authors ? " · " + esc(src.authors) : ""} · ${src.words.toLocaleString()} matched words
                 </div>
               </div>
               <span class="mono-pill">${src.pct}%</span>
@@ -1002,15 +1350,18 @@ In addition, our proposed follow-up investigation at the National Institute of B
           const num = Number(row.dataset.srcnum);
           const firstSent = r.parsed.sentences.find((s) => r.matches[s.index]?.num === num);
           if (firstSent) {
-            inspectSentence(firstSent.index);
-            document.querySelector(`[data-sidx="${firstSent.index}"]`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+            const targetSpan = body.querySelector(`[data-sidx="${firstSent.index}"]`);
+            inspectSentence(firstSent.index, targetSpan);
+            targetSpan?.scrollIntoView({ behavior: "smooth", block: "center" });
           }
         });
       });
     }
 
     const firstHit = r.parsed.sentences.find((s) => r.matches[s.index]) || r.parsed.sentences[0];
-    if (firstHit) inspectSentence(firstHit.index);
+    if (firstHit) {
+      inspectSentence(firstHit.index, body.querySelector(`[data-sidx="${firstHit.index}"]`));
+    }
     $("results-section").scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
@@ -1024,12 +1375,16 @@ In addition, our proposed follow-up investigation at the National Institute of B
     return out;
   }
 
-  function inspectSentence(idx) {
-    document.querySelectorAll(".sent-unit").forEach((el) => {
-      el.classList.toggle("selected", Number(el.dataset.sidx) === idx);
-    });
+  function inspectSentence(idx, spanEl = null) {
+    if (activeSelectedSpan) activeSelectedSpan.classList.remove("selected");
+    const el = spanEl || $("annotated-body").querySelector(`[data-sidx="${idx}"]`);
+    if (el) {
+      el.classList.add("selected");
+      activeSelectedSpan = el;
+    }
+
     if (!currentReport) return;
-    const s = currentReport.parsed.sentences.find((x) => x.index === idx);
+    const s = sentenceByIdx.get(idx);
     if (!s) return;
     const m = currentReport.matches[idx];
 
@@ -1073,7 +1428,6 @@ In addition, our proposed follow-up investigation at the National Institute of B
     `;
   }
 
-  // ==================== EXPORT STANDALONE HTML & PRINT PDF ====================
   $("btn-print-pdf").addEventListener("click", () => window.print());
 
   $("btn-export-html").addEventListener("click", () => {
@@ -1084,7 +1438,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
         (s) =>
           `<tr><td><strong>[${s.num}]</strong></td><td>${
             s.url ? `<a href="${esc(s.url)}">${esc(s.title)}</a>` : esc(s.title)
-          }</td><td>${esc(s.db)}</td><td>${s.words}</td><td><strong>${s.pct}%</strong></td></tr>`
+          }</td><td>${esc(s.db)}</td><td>${s.words.toLocaleString()}</td><td><strong>${s.pct}%</strong></td></tr>`
       )
       .join("") || "<tr><td colspan='5'>No matched sources.</td></tr>";
 
@@ -1099,7 +1453,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
     .src-badge{font-family:monospace;font-size:11px;font-weight:700;padding:1px 4px;border-radius:3px;color:#fff;background:#b91c1c;margin-right:3px}
     .src-hl{background:#fee2e2;border-bottom:2px solid #b91c1c;padding:1px 2px;border-radius:3px}</style></head>
     <body><h1>VeriScient Originality &amp; Similarity Report</h1>
-    <p style="font-family:sans-serif;color:#596777;font-size:13.5px"><strong>Document:</strong> ${esc(r.title)} &bull; <strong>Body Words:</strong> ${r.parsed.bodyWords} &bull; <strong>Generated:</strong> ${new Date().toLocaleString()}</p>
+    <p style="font-family:sans-serif;color:#596777;font-size:13.5px"><strong>Document:</strong> ${esc(r.title)} &bull; <strong>Body Words:</strong> ${r.parsed.bodyWords.toLocaleString()} &bull; <strong>Generated:</strong> ${new Date().toLocaleString()}</p>
     <div class="kpis">
       <div class="kpi"><small>Similarity Index</small><b>${r.overallPct}%</b></div>
       <div class="kpi"><small>Exact / Verbatim</small><b>${r.exactPct}%</b></div>
@@ -1117,7 +1471,6 @@ In addition, our proposed follow-up investigation at the National Institute of B
     a.click();
   });
 
-  // ==================== LOCAL CORPUS & PEER BATCH & HISTORY ====================
   $("corpus-file").addEventListener("change", async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
@@ -1129,13 +1482,13 @@ In addition, our proposed follow-up investigation at the National Institute of B
     }
   });
 
-  $("btn-add-corpus").addEventListener("click", () => {
+  $("btn-add-corpus").addEventListener("click", async () => {
     const txt = $("corpus-text").value.trim();
-    if (txt.split(/\s+/).filter(Boolean).length < 8) {
+    if (countWordsFast(txt) < 8) {
       alert("Please provide at least 8 words to index.");
       return;
     }
-    const p = parseDocument(txt, true, false);
+    const p = await parseDocumentAsync(txt, true, false);
     corpus.unshift({
       id: Date.now(),
       title: $("corpus-title").value.trim() || "Untitled Local Source",
@@ -1168,7 +1521,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
       <tr>
         <td><strong>${esc(d.title)}</strong>${d.authors ? `<div style="font-size:0.75rem;color:var(--ink-muted)">${esc(d.authors)}</div>` : ""}</td>
         <td><span class="mono-pill">${esc(d.category)}</span></td>
-        <td style="font-family: var(--font-mono);">${d.sents.length}</td>
+        <td style="font-family: var(--font-mono);">${d.sents.length.toLocaleString()}</td>
         <td><button type="button" class="btn-secondary" data-rm-corp="${d.id}">Remove</button></td>
       </tr>`
       )
@@ -1189,30 +1542,43 @@ In addition, our proposed follow-up investigation at the National Institute of B
     }
     const btn = $("btn-run-batch");
     btn.disabled = true;
-    btn.textContent = "Comparing...";
     try {
       const docs = [];
       for (const f of files) {
-        const txt = await extractUploadedFile(f);
-        const p = parseDocument(txt, true, false);
+        btn.textContent = `Reading ${f.name}...`;
+        await yieldToUI();
+        const txt = await extractUploadedFile(f, (msg) => { btn.textContent = msg; });
+        const p = await parseDocumentAsync(txt, true, false);
         docs.push({ name: f.name, words: Math.max(p.bodyWords, 1), sents: p.sentences });
       }
       const cards = [];
       for (let i = 0; i < docs.length; i++) {
         for (let j = i + 1; j < docs.length; j++) {
+          btn.textContent = `Comparing ${docs[i].name} vs ${docs[j].name}...`;
+          await yieldToUI();
+          const { pool, bigramInverted } = buildInvertedCandidateIndex(docs[j].sents.map((sb) => ({ text: sb.text, toks: sb.toks })));
           let mw = 0;
           const exs = [];
-          docs[i].sents.forEach((sa) => {
+          for (let aIdx = 0; aIdx < docs[i].sents.length; aIdx++) {
+            if (aIdx > 0 && aIdx % 60 === 0) await yieldToUI();
+            const sa = docs[i].sents[aIdx];
+            const qt = sa.toks || tokenizeOffsets(sa.text);
+            const cSet = new Set();
+            for (let k = 0; k < qt.length - 1; k++) {
+              if (qt[k].stop && qt[k + 1].stop) continue;
+              const hit = bigramInverted.get(`${qt[k].stem}|${qt[k + 1].stem}`);
+              if (hit) hit.forEach((id) => cSet.add(id));
+            }
             let best = null;
-            docs[j].sents.forEach((sb) => {
-              const al = alignPair(sa.text, sb.text, 6);
-              if (al && (!best || al.similarity > best.similarity)) best = { ...al, bText: sb.text };
-            });
+            for (const cIdx of cSet) {
+              const al = alignPrepared(sa.text, qt, pool[cIdx], 6);
+              if (al && (!best || al.similarity > best.similarity)) best = { ...al, bText: pool[cIdx].text };
+            }
             if (best) {
               mw += best.matchedWords;
               if (exs.length < 5) exs.push({ a: sa.text, b: best.bText, sim: Math.round(best.similarity * 100) });
             }
-          });
+          }
           const pct = +((Math.min(docs[i].words, mw) / docs[i].words) * 100).toFixed(1);
           cards.push(`
             <div class="surface-card">
@@ -1264,7 +1630,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
         (h) => `
       <tr>
         <td><strong>${esc(h.title)}</strong></td>
-        <td style="font-family:var(--font-mono)">${h.parsed?.bodyWords ?? 0}</td>
+        <td style="font-family:var(--font-mono)">${(h.parsed?.bodyWords ?? 0).toLocaleString()}</td>
         <td><span class="status-pill ${h.overallPct >= 25 ? "pill-high" : h.overallPct > 5 ? "pill-warn" : "pill-clean"}">${h.overallPct}%</span></td>
         <td style="font-family:var(--font-mono)">${h.exactPct}% / ${h.paraPct}%</td>
         <td style="font-family:var(--font-mono)">${(h.sources || []).length}</td>
