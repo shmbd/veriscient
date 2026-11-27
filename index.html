@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VeriScient — Academic Plagiarism &amp; Source Similarity Suite</title>
-  <meta name="description" content="Privacy-first academic plagiarism and source similarity checker querying PubMed, PubMed Central Full-Text, Europe PMC, CrossRef, Wikipedia, and local PDF/DOCX reference libraries directly in your browser." />
-  <meta property="og:title" content="VeriScient — Academic Plagiarism &amp; Similarity Checker" />
-  <meta property="og:description" content="Word-level exact, patchwritten, and paraphrased plagiarism detection across 240M+ scholarly articles and local PDF/DOCX libraries." />
+  <title>VeriScient — Academic Plagiarism, Mosaic &amp; Semantic Similarity Suite</title>
+  <meta name="description" content="Sentence-level academic plagiarism, mosaic patchwork, and semantic paraphrase checker querying PubMed, PubMed Central Full-Text, Europe PMC, CrossRef, Wikipedia, and local PDF/DOCX reference libraries." />
+  <meta property="og:title" content="VeriScient — Sentence-Level Plagiarism &amp; Semantic Paraphrase Checker" />
+  <meta property="og:description" content="Granular sentence, clause, and mosaic plagiarism detection with distinct Exact vs. Paraphrased inline highlighting across 240M+ scholarly articles." />
   <meta property="og:type" content="website" />
   <meta name="theme-color" content="#14456b" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -25,7 +25,7 @@
         <img src="./favicon.svg" alt="" class="brand-mark" width="30" height="30" />
         <div>
           <h1 class="brand-title">VeriScient</h1>
-          <span class="brand-tagline">Academic Plagiarism &amp; Source Similarity Suite</span>
+          <span class="brand-tagline">Sentence-Level Plagiarism, Mosaic &amp; Semantic Similarity Suite</span>
         </div>
       </div>
 
@@ -58,10 +58,10 @@
       <div id="composer-card" class="surface-card">
         <div class="composer-bar">
           <span class="db-list-note">
-            Live sources: <strong>PubMed (37M)</strong> &middot; <strong>PMC Full-Text (10.5M)</strong> &middot; <strong>Europe PMC (43M)</strong> &middot; <strong>CrossRef (150M)</strong> &middot; <strong>Wikipedia</strong> &middot; <strong>Local Corpus</strong>
+            Per-sentence live search: <strong>PubMed (37M)</strong> &middot; <strong>PMC Full-Text (10.5M)</strong> &middot; <strong>Europe PMC (43M)</strong> &middot; <strong>CrossRef (150M)</strong> &middot; <strong>Wikipedia</strong> &middot; <strong>Local Corpus</strong>
           </span>
           <div style="display: flex; gap: 0.45rem; flex-wrap: wrap;">
-            <button type="button" id="btn-demo-published" class="btn-secondary">Try Sample Paper Check</button>
+            <button type="button" id="btn-demo-published" class="btn-secondary">Try Mosaic + Paraphrase Demo</button>
             <button type="button" id="btn-clear-form" class="btn-secondary">Clear</button>
           </div>
         </div>
@@ -81,10 +81,10 @@
 
             <div>
               <label for="doc-text" class="field-label">Manuscript Text (paste below or import .pdf / .docx / .txt on the right)</label>
-              <textarea id="doc-text" class="manuscript-textarea" placeholder="Paste your abstract, manuscript section, or student thesis draft here..."></textarea>
+              <textarea id="doc-text" class="manuscript-textarea" placeholder="Paste an abstract, multi-source paragraph, manuscript section, or upload a .pdf / .docx draft..."></textarea>
               <div class="word-counter-row">
                 <span id="live-word-count">0 words</span>
-                <span>Documents remain private in your browser — only search phrases query public scholarly APIs</span>
+                <span>Evaluates every sentence &amp; clause independently for verbatim, mosaic, and paraphrased overlap</span>
               </div>
             </div>
           </div>
@@ -99,7 +99,7 @@
 
             <label class="chk-label" for="chk-online">
               <input id="chk-online" type="checkbox" checked />
-              <span>Search live online databases (<strong>PubMed</strong>, <strong>PMC Full-Text</strong>, <strong>Europe PMC</strong>, <strong>CrossRef</strong>, <strong>Wikipedia</strong>)</span>
+              <span>Search live online databases per sentence (<strong>PubMed</strong>, <strong>PMC Full-Text</strong>, <strong>Europe PMC</strong>, <strong>CrossRef</strong>, <strong>Wikipedia</strong>)</span>
             </label>
 
             <label class="chk-label" for="chk-excl-refs">
@@ -118,7 +118,7 @@
             </label>
 
             <button type="submit" id="btn-submit-check" class="btn-primary">
-              Check Plagiarism &amp; Sources
+              Run Sentence &amp; Paraphrase Scan
             </button>
 
             <div id="scan-progress" class="scan-progress-wrap">
@@ -143,23 +143,23 @@
               <span id="kpi-overall" class="kpi-num">0.0%</span>
               <span id="kpi-status-pill" class="status-pill pill-clean">Original</span>
             </div>
-            <div id="kpi-ext-sub" class="kpi-sub">External: 0.0% &middot; Self-Overlap: 0.0%</div>
+            <div id="kpi-ext-sub" class="kpi-sub">0 of 0 sentences flagged</div>
           </div>
 
-          <div class="kpi-card">
-            <div class="kpi-kicker">Exact / Verbatim Copy</div>
+          <div class="kpi-card kpi-card-exact">
+            <div class="kpi-kicker">Exact / Verbatim Match</div>
             <div class="kpi-val-row">
-              <span id="kpi-exact" class="kpi-num">0.0%</span>
+              <span id="kpi-exact" class="kpi-num kpi-num-exact">0.0%</span>
             </div>
-            <div class="kpi-sub">Word-for-word aligned clauses (&ge; 6 words)</div>
+            <div class="kpi-sub">Direct copy or minor word edits</div>
           </div>
 
-          <div class="kpi-card">
-            <div class="kpi-kicker">Patchwritten / Paraphrased</div>
+          <div class="kpi-card kpi-card-para">
+            <div class="kpi-kicker">Paraphrased / Semantic Match</div>
             <div class="kpi-val-row">
-              <span id="kpi-para" class="kpi-num">0.0%</span>
+              <span id="kpi-para" class="kpi-num kpi-num-para">0.0%</span>
             </div>
-            <div class="kpi-sub">Synonym-swapped or restructured source text</div>
+            <div class="kpi-sub">Synonym-swapped, voice-flipped, or restructured</div>
           </div>
 
           <div class="kpi-card" style="display: flex; flex-direction: column; justify-content: space-between;">
@@ -180,22 +180,37 @@
         <div class="split-workbench">
           <article class="manuscript-sheet" aria-label="Annotated document">
             <div class="sheet-head">
-              <h2 id="report-doc-title" class="sheet-title">Document</h2>
-              <div id="report-doc-meta" class="sheet-meta">Click any numbered highlight [1], [2]... to view side-by-side word comparison.</div>
+              <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; flex-wrap: wrap;">
+                <div>
+                  <h2 id="report-doc-title" class="sheet-title">Document</h2>
+                  <div id="report-doc-meta" class="sheet-meta">Click any highlighted sentence or clause to inspect its matched source snippet and similarity score.</div>
+                </div>
+                <div class="tier-legend" aria-label="Highlight color legend">
+                  <span class="legend-chip"><span class="legend-swatch swatch-exact"></span> Exact / Verbatim</span>
+                  <span class="legend-chip"><span class="legend-swatch swatch-para"></span> Paraphrased / Semantic</span>
+                  <span class="legend-chip"><span class="legend-swatch swatch-self"></span> Self-Overlap</span>
+                </div>
+              </div>
             </div>
             <div id="annotated-body" class="annotated-prose"></div>
+
+            <!-- Sentence-by-Sentence Flagged Matches Breakdown -->
+            <div id="flagged-sentences-wrap" class="flagged-list-section">
+              <h3 class="panel-heading" style="margin-bottom: 0.65rem;">Flagged Sentences &amp; Clauses Breakdown</h3>
+              <div id="flagged-sentences-list" class="flagged-sentences-list"></div>
+            </div>
           </article>
 
           <aside class="inspector-rail">
             <div class="surface-card no-print">
-              <h3 class="panel-heading">Side-by-Side Source Comparison</h3>
+              <h3 class="panel-heading">Sentence Source &amp; Similarity Inspector</h3>
               <div id="inspector-pane" style="font-size: 0.83rem; color: var(--ink-muted);">
-                Click any highlighted sentence in the manuscript to inspect the exact source passage, shared terms, and publication link.
+                Click any highlighted sentence in the manuscript to inspect its Exact vs. Paraphrased tier, similarity breakdown, and matched source snippet.
               </div>
             </div>
 
             <div class="surface-card">
-              <h3 class="panel-heading">Primary Matched Sources</h3>
+              <h3 class="panel-heading">Matched Sources Across Document</h3>
               <div id="matched-sources-pane" style="font-size: 0.83rem; color: var(--ink-muted);">
                 No matched sources detected.
               </div>
@@ -211,7 +226,7 @@
         <div class="surface-card" style="display: flex; flex-direction: column; gap: 0.8rem;">
           <h2 class="panel-heading" style="margin-bottom: 0;">Add Local Papers or Theses</h2>
           <p style="margin: 0; font-size: 0.8rem; color: var(--ink-secondary);">
-            Index paywalled journal PDFs, `.docx` manuscripts, or past MS student theses locally in your browser storage.
+            Index paywalled journal PDFs, <code>.docx</code> manuscripts, or past MS student theses locally in your browser storage.
           </p>
           <div>
             <label for="corpus-cat" class="field-label">Collection Category</label>
@@ -265,7 +280,7 @@
       <div class="surface-card" style="margin-bottom: 1.2rem;">
         <h2 class="panel-heading">Batch Student Submission Cross-Comparison</h2>
         <p style="margin: 0 0 0.9rem; font-size: 0.84rem; color: var(--ink-secondary);">
-          Select 2 or more student thesis drafts or assignments (<code>.pdf</code>, <code>.docx</code>, <code>.txt</code>) to detect copied or patchwritten passages shared between peers.
+          Select 2 or more student thesis drafts or assignments (<code>.pdf</code>, <code>.docx</code>, <code>.txt</code>) to detect copied, mosaic, or paraphrased sentences shared between peers.
         </p>
         <div style="display: flex; gap: 0.85rem; align-items: center; flex-wrap: wrap;">
           <input id="batch-files" type="file" accept=".pdf,.docx,.txt,.md" multiple class="text-input" style="max-width: 420px;" />
@@ -298,7 +313,7 @@
   </main>
 
   <footer class="site-footer">
-    VeriScient Academic Originality &amp; Source Similarity Suite &middot; Client-side architecture powered by live NCBI PubMed, PMC Full-Text, Europe PMC, CrossRef &amp; Wikipedia APIs.
+    VeriScient Sentence-Level Originality &amp; Semantic Similarity Suite &middot; Powered by live NCBI PubMed, PMC Full-Text, Europe PMC, CrossRef &amp; Wikipedia APIs.
   </footer>
 
   <script src="./app.js" defer></script>
