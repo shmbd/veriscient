@@ -1,7 +1,9 @@
 /* ==========================================================================
-   VeriScient — High-Throughput Academic Plagiarism & Paraphrase Engine v3.0
-   Verbatim + Patchwritten + Deep Semantic/Lexical Paraphrase Detection
-   Optimized for Short Abstracts & Large Multi-Page PDFs (4 MB–50 MB+)
+   VeriScient — Sentence-Level, Mosaic & Semantic Paraphrase Engine (v4.0)
+   - Granular Sentence, Sub-Clause & Sliding-Window Segmentation
+   - Independent Per-Sentence Multi-Source Retrieval (Mosaic Plagiarism)
+   - Hybrid Lexical + TF-IDF Concept/Subword Cosine Semantic Similarity
+   - Distinct Tier Reporting: Exact / Verbatim vs. Paraphrased / Semantic
    ========================================================================== */
 
 (() => {
@@ -15,13 +17,13 @@
     "such","both","each","more","most","other","some","very","via","per","upon",
     "within","without","among","across","toward","towards","whether","because",
     "although","though","since","until","unless","there","their","they","them",
-    "our","we","us","you","your","he","she","his","her","one","ones"
+    "our","we","us","you","your","he","she","his","her","one","ones","et","al"
   ]);
 
   const PARAPHRASE_VOLATILE = new Set([
     "beneficial","helpful","favorable","advantageous","salutary","useful","valuable",
     "live","living","viable","active","current","present","recent","modern","new","novel",
-    "research","study","investigation","work","paper","article","report","experiment","trial",
+    "research","study","studies","investigation","work","paper","article","report","experiment","trial",
     "aim","aims","aimed","goal","objective","purpose","seek","seeks","sought","designed",
     "assess","assessed","evaluate","evaluated","examine","examined","investigate","investigated",
     "analyze","analyzed","determine","determined","explore","explored","test","tested",
@@ -33,7 +35,7 @@
     "secure","safe","harmless","effective","reliable","potent","strong","stronger","robust",
     "management","managing","treatment","treating","control","controlling","therapy","alleviation",
     "demonstrated","showed","shown","exhibited","displayed","revealed","indicated","manifested",
-    "confirmed","proved","observed","found","detected","recorded","noted","achieved",
+    "confirmed","proved","observed","found","detected","recorded","noted","achieved","suggested",
     "selected","chosen","picked","identified","screened","isolated","obtained","recovered","derived",
     "potential","promising","prospective","candidate","candidates","putative","possible",
     "positive","negative","impact","effect","effects","outcome","outcomes","influence","response",
@@ -42,12 +44,29 @@
     "modest","reduced","decreased","diminished","attenuated","alleviated","lowered",
     "lengthened","prolonged","extended","increased","elevated","enhanced","augmented","improved",
     "combination","combined","mixture","consortium","blend","individual","single","separate","alone",
-    "conclusion","overall","summary","collectively","together","might","could","may","potentially"
+    "conclusion","overall","summary","collectively","together","might","could","may","potentially",
+    "furthermore","moreover","additionally","consequently","nevertheless","nonetheless","importantly",
+    "previously","recently","widely","commonly","generally","typically","usually","often","frequently",
+    "enable","enables","enabled","enabling","allow","allows","allowed","allowing","permit","permits",
+    "permitted","permitting","facilitate","facilitates","facilitated","represent","represents","based",
+    "rely","relies","relied","streamlined","simplified","adaptation","version","desired","chosen",
+    "introduce","introduced","introducing","deliver","delivered","delivering","artificial","synthetic",
+    "targeted","bound","complexed","existing","added","adding","removed","removing","removal","insertion"
   ]);
+
+  const BOILERPLATE_PATTERNS = [
+    /^all\s+(?:authors|experiments|procedures|analyses|assays)\s+(?:were|have\s+been|read)/i,
+    /^(?:the\s+)?authors?\s+declare\s+(?:that\s+)?(?:they\s+have\s+)?no\s+(?:competing|conflict)/i,
+    /^data\s+(?:are|were)\s+(?:expressed|presented|shown|reported)\s+as\s+mean/i,
+    /^statistical\s+(?:analysis|analyses|significance)\s+(?:was|were)\s+(?:performed|conducted|determined|set)/i,
+    /^(?:a\s+)?p[\s-]*value\s*(?:of\s*)?(?:<|less\s+than)\s*0\.0\d+\s+was\s+considered/i,
+    /^informed\s+consent\s+was\s+obtained\s+from\s+all/i,
+    /^this\s+(?:study|work|research)\s+was\s+(?:supported|funded|approved)\s+by/i
+  ];
 
   const ABBR = new Set([
     "et al","e.g","i.e","vs","cf","fig","figs","eq","vol","no","pp","approx",
-    "dr","prof","sp","spp","subsp","var","str","viz"
+    "dr","prof","sp","spp","subsp","var","str","viz","inc","ltd","st","mr","mrs"
   ]);
 
   const NUMBER_WORDS = {
@@ -66,23 +85,23 @@
     ["several","multiple","various","numerous","diverse","many","varied","assorted"],
     ["disease","disorder","illness","ailment","pathology","condition","syndrome","affliction","malady","infection"],
     ["diarrhea","diarrheal","antidiarrheal","diarrhoea","diarrhoeal","loose"],
-    ["current","present","ongoing","this","contemporary"],
+    ["current","present","ongoing","contemporary"],
     ["research","study","investigation","inquiry","work","examination","exploration"],
     ["aim","objective","goal","purpose","seek","intend","strive","focus"],
-    ["assess","evaluate","examine","investigate","analyze","appraise","determine","explore","test","measure","quantify","characterize"],
+    ["assess","assessment","evaluate","evaluation","examine","examination","investigate","analyze","analysis","appraise","determine","explore","test","measure","quantify"],
     ["activity","efficacy","potency","effect","effectiveness","action","capability","capacity","performance","bioactivity"],
-    ["potential","promising","prospective","candidate","putative","viable","possible"],
-    ["utilize","use","employ","apply","adopt","leverage","implement","harness"],
+    ["potential","promising","prospective","candidate","putative","possible"],
+    ["utilize","utilization","use","employ","apply","application","adopt","adoption","leverage","implement","implementation","harness"],
     ["invitro","laboratory","benchtop","testtube","cellfree","culturebased"],
     ["invivo","animal","preclinical","organismal"],
     ["approach","method","methodology","technique","procedure","protocol","strategy","assay","modality","framework"],
     ["strain","isolate","variant","clone","biovar","serovar","culture"],
-    ["isolate","obtain","recover","extract","derive","purify","harvest","collect"],
+    ["isolate","isolation","obtain","recover","recovery","extract","extraction","derive","purify","harvest","collect"],
     ["dairy","milk","yogurt","fermented","curd","cheese","lacteal"],
     ["product","food","source","sample","matrix","commodity"],
-    ["screen","select","choose","pick","identify","filter","shortlist"],
-    ["characterization","characterize","profiling","profile","typing","evaluation","assessment","property","trait","feature","attribute"],
-    ["demonstrate","show","exhibit","display","reveal","indicate","manifest","confirm","establish","verify","evidence","present"],
+    ["screen","screening","select","selection","choose","chosen","pick","identify","filter","shortlist"],
+    ["characterization","characterize","profiling","profile","typing","property","trait","feature","attribute"],
+    ["demonstrate","demonstration","show","exhibit","display","reveal","indicate","manifest","confirm","establish","verify","evidence"],
     ["nonhemolytic","ahaemolytic","anhemolytic","gammahemolytic"],
     ["hemolytic","hemolysis","haemolytic","haemolysis"],
     ["acid","acidic","acidity","lowph","gastric"],
@@ -90,53 +109,106 @@
     ["bile","bilesalt","cholate","oxgall"],
     ["strong","potent","robust","high","superior","greater","vigorous","marked","pronounced","elevated","enhanced"],
     ["adherence","adhere","adhesion","adhesive","attachment","attach","binding","bind","colonization","mucoadhesive"],
-    ["rate","level","degree","capacity","ratio","percentage","proportion","ability","efficiency"],
+    ["rate","level","degree","ratio","percentage","proportion","ability","efficiency","frequency","incidence"],
     ["antimicrobial","antibacterial","antagonistic","inhibitory","bactericidal","bacteriostatic","antiinfective"],
     ["enteric","intestinal","gut","gastrointestinal","bowel","enteropathogenic","enteropathogen"],
-    ["pathogen","enteropathogen","infectious","diseasecausing"],
-    ["identify","characterize","confirm","classify","type","determine","verify"],
-    ["molecular","genetic","genomic","dnabase","taxonomic"],
-    ["wholegenome","wgs","genome","genomic"],
+    ["pathogen","infectious","diseasecausing"],
+    ["molecular","genetic","dnabase","taxonomic"],
+    ["wholegenome","wgs","genome","genomic","dna"],
     ["sequencing","sequence","ngs"],
-    ["experiment","trial","test","assay","bioassay","evaluation"],
-    ["induce","trigger","provoke","cause","elicit","evoke","stimulate","generate"],
+    ["experiment","experimental","trial","bioassay"],
+    ["induce","induced","induction","trigger","triggered","provoke","cause","elicit","evoke","stimulate","generate"],
     ["mouse","mice","murine","rodent"],
-    ["positive","favorable","beneficial","protective","ameliorative","curative","effective"],
+    ["positive","ameliorative","curative"],
     ["impact","influence","outcome","result","consequence","response","benefit"],
-    ["compare","contrast","relative","versus","against","benchmark"],
+    ["compare","comparison","contrast","relative","versus","against","benchmark"],
     ["control","reference","standard","baseline","comparator"],
     ["negative","untreated","vehicle","placebo","sham"],
     ["broth","medium","media","solution","buffer"],
-    ["significant","substantial","marked","notable","considerable","pronounced","statistically","meaningful"],
-    ["lengthen","prolong","extend","delay","increase","postpone","stretch"],
-    ["latency","onset","delay","incubation","lag"],
+    ["significant","substantial","notable","considerable","statistically","meaningful"],
+    ["lengthen","prolong","extend","delay","increase","postpone","stretch","elevate","augment","boost","amplify"],
+    ["latency","onset","incubation","lag"],
     ["period","duration","time","interval","phase","span"],
-    ["reduce","decrease","diminish","attenuate","alleviate","lower","mitigate","suppress","curtail","relieve","lessen","ameliorate"],
+    ["reduce","reduction","decrease","diminish","attenuate","attenuation","alleviate","lower","mitigate","mitigation","suppress","suppression","curtail","relieve","lessen","ameliorate"],
     ["symptom","sign","manifestation","episode","severity","output","defecation","stool"],
-    ["comparatively","relatively","bycontrast","conversely","however","meanwhile"],
-    ["low","weak","weaker","minimal","modest","poor","inferior","lesser","limited","slight","reduced"],
-    ["find","observe","detect","record","note","see","notice","report"],
+    ["comparatively","relatively","bycontrast","conversely","meanwhile"],
+    ["low","weak","weaker","minimal","modest","poor","inferior","lesser","limited","slight"],
+    ["find","observe","observation","detect","detection","record","note","notice","report"],
     ["combination","combine","mixture","consortium","blend","cocktail","coadministration","synergy","synergistic","multi","mixed","joint"],
-    ["individual","single","alone","separate","monotherapy","solo","solitary","each"],
-    ["conclusion","conclude","overall","summary","summarize","collectively","together","ultimately","therefore","thus"],
+    ["individual","single","alone","separate","monotherapy","solo","solitary"],
+    ["conclusion","conclude","overall","summary","summarize","collectively","together","ultimately"],
     ["essential","crucial","vital","critical","key","pivotal","important","fundamental","indispensable"],
     ["novel","new","innovative","emerging","original","unprecedented"],
-    ["rapid","fast","quick","swift","accelerated","prompt"],
-    ["accurate","precise","reliable","exact","consistent","reproducible"],
-    ["challenge","limitation","obstacle","barrier","difficulty","problem","drawback","constraint"],
+    ["rapid","fast","quick","swift","accelerated","prompt","speedy"],
+    ["accurate","accuracy","precise","precision","reliable","reliability","exact","consistent","reproducible"],
+    ["challenge","limitation","obstacle","barrier","difficulty","problem","drawback","constraint","bottleneck"],
     ["enable","allow","permit","facilitate","empower","support"],
-    ["require","necessitate","demand","need","depend"],
-    ["population","cohort","group","sample","participant","subject","patient"],
-    ["concentration","dose","dosage","level","amount","titer"],
-    ["inhibit","suppress","block","prevent","hinder","arrest","impede","curb"],
-    ["expression","transcription","upregulation","downregulation","abundance","level"],
-    ["gene","genetic","locus","allele","operon","coding"],
-    ["protein","enzyme","peptide","polypeptide","catalyst"],
-    ["cell","cellular","intracellular","extracellular"],
-    ["mechanism","pathway","process","mode","route","cascade"],
-    ["analysis","analytic","examination","assay","inspection","computation"],
-    ["data","dataset","record","measurement","observation","evidence"]
+    ["require","requirement","necessitate","demand","need","depend"],
+    ["population","cohort","group","participant","subject","patient","individual"],
+    ["concentration","dose","dosage","amount","titer","content"],
+    ["inhibit","inhibition","block","blockade","prevent","prevention","hinder","arrest","impede","curb"],
+    ["proliferate","proliferation","growth","multiply","multiplication","expansion","replication"],
+    ["expression","transcription","upregulation","downregulation","abundance"],
+    ["gene","locus","allele","operon","coding","transgene"],
+    ["modify","modification","edit","editing","alter","alteration","engineer","engineering","manipulate","manipulation"],
+    ["cut","cleave","cleavage","incision","scission","break","excise","excision"],
+    ["remove","removal","delete","deletion","eliminate","elimination","ablate","ablation","knockout"],
+    ["insert","insertion","add","addition","introduce","introduction","deliver","delivery","integrate","integration"],
+    ["synthetic","artificial","engineered","manmade","designed","fabricated"],
+    ["simplified","streamlined","minimalist","compact","adapted","adaptation","version","form"],
+    ["complex","bound","coupled","conjugated","assembled","associated","hybridized"],
+    ["nuclease","enzyme","endonuclease","protease","polymerase","catalyst","protein"],
+    ["location","locus","site","position","region","target","spot"],
+    ["desired","chosen","selected","specific","targeted","intended","predetermined"],
+    ["antiviral","phage","bacteriophage","viral","immune","defense","immunity","protection"],
+    ["cell","cellular","intracellular","cytoplasmic","host"],
+    ["organism","species","lifeform","creature","biological"],
+    ["mechanism","pathway","process","mode","route","cascade","system"],
+    ["data","dataset","record","measurement","metric"],
+    ["algorithm","model","network","architecture","classifier","predictor","estimator"],
+    ["train","training","learn","learning","optimize","optimization","calibrate","finetune"],
+    ["predict","prediction","forecast","estimate","estimation","infer","inference","classify","classification"],
+    ["compute","computation","computational","calculate","calculation","simulate","simulation","process"],
+    ["energy","power","electricity","thermal","caloric","wattage"],
+    ["emission","pollutant","discharge","greenhouse","carbon","exhaust","effluent"],
+    ["climate","environmental","ecological","atmospheric","ecosystem","biosphere"],
+    ["policy","regulation","governance","legislation","mandate","guideline","standard"],
+    ["economic","financial","fiscal","monetary","market","commercial","cost","expense","expenditure"],
+    ["consume","consumption","intake","uptake","ingest","ingestion","absorb","absorption"],
+    ["synthesize","synthesis","produce","production","generate","generation","fabricate","manufacture"],
+    ["degrade","degradation","decompose","decomposition","breakdown","hydrolysis","catabolism"],
+    ["toxicity","toxic","cytotoxic","cytotoxicity","adverse","harmful","deleterious","noxious"],
+    ["mortality","death","fatality","lethality","survival"],
+    ["prevalence","incidence","occurrence","burden","spread","distribution"],
+    ["diagnose","diagnosis","diagnostic","biomarker","prognosis","prognostic","screen"]
   ];
+
+  const DERIVATIONAL_ROOTS = {
+    inhibit: "inhibit", inhibition: "inhibit", inhibitory: "inhibit",
+    proliferate: "prolifer", proliferation: "prolifer", proliferative: "prolifer",
+    modify: "modif", modification: "modif", modified: "modif",
+    cleave: "cleav", cleavage: "cleav", cleaved: "cleav",
+    remove: "remov", removal: "remov", removed: "remov",
+    insert: "insert", insertion: "insert", inserted: "insert",
+    deliver: "deliver", delivery: "deliver", delivered: "deliver",
+    consume: "consum", consumption: "consum", consumed: "consum",
+    absorb: "absorb", absorption: "absorb", absorbed: "absorb",
+    reduce: "reduc", reduction: "reduc", reduced: "reduc",
+    produce: "produc", production: "produc", produced: "produc",
+    induce: "induc", induction: "induc", induced: "induc",
+    synthesize: "synthes", synthesis: "synthes", synthetic: "synthes",
+    analyze: "analyz", analysis: "analyz", analytical: "analyz",
+    diagnose: "diagnos", diagnosis: "diagnos", diagnostic: "diagnos",
+    characterize: "characteriz", characterization: "characteriz", characterized: "characteriz",
+    administer: "administ", administration: "administ", administered: "administ",
+    infect: "infect", infection: "infect", infectious: "infect",
+    resist: "resist", resistance: "resist", resistant: "resist",
+    adhere: "adher", adherence: "adher", adhesion: "adher",
+    express: "express", expression: "express", expressed: "express",
+    mutate: "mutat", mutation: "mutat", mutant: "mutat",
+    regulate: "regulat", regulation: "regulat", regulatory: "regulat",
+    activate: "activat", activation: "activat", activated: "activat"
+  };
 
   const DOT = "\uE000";
   const CORPUS_KEY = "veriscient_prod_corpus_v1";
@@ -155,11 +227,25 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const yieldToUI = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-  // ==================== MORPHOLOGICAL STEMMER & CONCEPT THESAURUS ====================
+  async function runPool(tasks, concurrency = 6) {
+    const results = [];
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(concurrency, tasks.length) }, async () => {
+      while (idx < tasks.length) {
+        const cur = idx++;
+        results[cur] = await tasks[cur]();
+      }
+    });
+    await Promise.all(workers);
+    return results;
+  }
+
+  // ==================== MORPHOLOGICAL STEMMER, CONCEPT SYNSETS & FUZZY MATCHING ====================
   const stemCache = new Map();
   function stem(rawWord) {
     let w = rawWord.toLowerCase();
     if (NUMBER_WORDS[w]) return NUMBER_WORDS[w];
+    if (DERIVATIONAL_ROOTS[w]) return DERIVATIONAL_ROOTS[w];
     if (w.length <= 3) return w;
     const cached = stemCache.get(w);
     if (cached !== undefined) return cached;
@@ -177,14 +263,19 @@
       .replace(/colour/g, "color")
       .replace(/characteris/g, "characteriz")
       .replace(/utilis/g, "utiliz")
-      .replace(/analys/g, "analyz");
+      .replace(/analys/g, "analyz")
+      .replace(/synthesi[sz]/g, "synthes")
+      .replace(/organis/g, "organiz");
 
-    if (s === "mice" || s === "mouse" || s === "murine") s = "mous";
+    if (DERIVATIONAL_ROOTS[s]) s = DERIVATIONAL_ROOTS[s];
+    else if (s === "mice" || s === "mouse" || s === "murine") s = "mous";
     else if (s === "bacteria" || s === "bacterium" || s === "bacterial") s = "bacteri";
     else if (s === "live" || s === "living" || s === "lived" || s === "lives") s = "liv";
     else if (s === "used" || s === "using" || s === "uses" || s === "usage") s = "use";
     else if (s === "shown" || s === "showed" || s === "showing" || s === "shows") s = "show";
     else if (s === "found" || s === "finding" || s === "findings" || s === "finds") s = "find";
+    else if (s === "added" || s === "adding" || s === "adds" || s === "addition") s = "add";
+    else if (s === "cut" || s === "cuts" || s === "cutting") s = "cut";
     else {
       for (const suf of [
         "izations","ization","ational","abilities","ability","ologies","ology",
@@ -198,6 +289,7 @@
         }
       }
       if (s.endsWith("e") && s.length >= 5) s = s.slice(0, -1);
+      if (DERIVATIONAL_ROOTS[s]) s = DERIVATIONAL_ROOTS[s];
     }
 
     if (stemCache.size > 50000) stemCache.clear();
@@ -210,6 +302,7 @@
     const cid = `c#${idx}`;
     group.forEach((word) => {
       const clean = word.toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (!clean) return;
       STEM_TO_CONCEPT.set(clean, cid);
       STEM_TO_CONCEPT.set(stem(clean), cid);
     });
@@ -223,6 +316,34 @@
       if (STEM_TO_CONCEPT.has(sub)) return STEM_TO_CONCEPT.get(sub);
     }
     return st;
+  }
+
+  function fuzzyTokenDice(a, b) {
+    if (a === b) return 1.0;
+    if (a.length < 4 || b.length < 4) return 0;
+    if (Math.abs(a.length - b.length) > 3) return 0;
+    if (a[0] !== b[0]) return 0;
+    const bgA = new Set();
+    for (let i = 0; i < a.length - 1; i++) bgA.add(a.slice(i, i + 2));
+    let inter = 0;
+    const totalB = b.length - 1;
+    for (let i = 0; i < totalB; i++) {
+      if (bgA.has(b.slice(i, i + 2))) inter++;
+    }
+    return (2 * inter) / (bgA.size + totalB);
+  }
+
+  function stripInlineCitations(text) {
+    return String(text ?? "")
+      .replace(/\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]/g, " ")
+      .replace(/\((?:[A-Z][A-Za-z'-]+(?:\s+(?:et\s+al\.?|and\s+[A-Z][A-Za-z'-]+|&\s*[A-Z][A-Za-z'-]+))?,?\s*\d{4}[a-z]?(?:\s*;\s*[^)]*)?)\)/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function isBoilerplateSentence(text) {
+    const clean = stripInlineCitations(text).trim();
+    return BOILERPLATE_PATTERNS.some((re) => re.test(clean));
   }
 
   function tokenizeOffsets(text) {
@@ -252,6 +373,7 @@
           const mergedNorm = cur.norm + nxt.norm;
           const st = stem(mergedNorm);
           out.push({
+            orig: `${cur.orig} ${nxt.orig}`,
             norm: mergedNorm,
             stem: st,
             concept: getConcept(mergedNorm, st),
@@ -275,6 +397,7 @@
         (mappedNorm.length >= 4 || /\d/.test(mappedNorm) || /^[A-Z]{2,}/.test(cur.orig));
 
       out.push({
+        orig: cur.orig,
         norm: mappedNorm,
         stem: st,
         concept,
@@ -287,6 +410,48 @@
     return out;
   }
 
+  function buildChar4GramVector(toks) {
+    const vec = new Map();
+    let normSq = 0;
+    for (let i = 0; i < toks.length; i++) {
+      const t = toks[i];
+      if (t.stop || t.norm.length < 4) continue;
+      const padded = `^${t.stem}$`;
+      const weight = t.isSpecific ? 1.25 : 0.7;
+      for (let k = 0; k <= padded.length - 4; k++) {
+        const g = padded.slice(k, k + 4);
+        vec.set(g, (vec.get(g) || 0) + weight);
+      }
+    }
+    for (const v of vec.values()) normSq += v * v;
+    return { vec, norm: Math.sqrt(normSq) || 1e-6 };
+  }
+
+  function cosineMapVectors(a, b) {
+    if (!a.vec.size || !b.vec.size) return 0;
+    const [small, large] = a.vec.size <= b.vec.size ? [a, b] : [b, a];
+    let dot = 0;
+    for (const [k, v] of small.vec.entries()) {
+      const bv = large.vec.get(k);
+      if (bv !== undefined) dot += v * bv;
+    }
+    return dot / (a.norm * b.norm);
+  }
+
+  function extractVoiceSignature(rawText, toks) {
+    const low = rawText.toLowerCase();
+    const isPassive = /\b(?:was|were|is|are|been|being)\s+(?:[a-z]+ly\s+)?[a-z]{4,}(?:ed|en|wn)\b/.test(low);
+    const byIdx = toks.findIndex((t, idx) => idx > 1 && t.orig.toLowerCase() === "by");
+    const contentConcepts = toks.filter((t) => !t.stop).map((t) => t.concept);
+    return {
+      isPassive,
+      hasByAgent: isPassive && byIdx > 0,
+      headConcepts: new Set(contentConcepts.slice(0, 3)),
+      tailConcepts: new Set(contentConcepts.slice(-3))
+    };
+  }
+
+  // ==================== PDF.JS BACKGROUND WORKER ====================
   let pdfWorkerReadyPromise = null;
   async function ensurePdfWorker() {
     if (!window.pdfjsLib) {
@@ -308,7 +473,7 @@
     return pdfWorkerReadyPromise;
   }
 
-  // ==================== SCIENTIFIC PARSER & SENTENCE SPLITTER ====================
+  // ==================== GRANULAR SENTENCE, CLAUSE & SLIDING-WINDOW SEGMENTATION ====================
   function normalizeText(t) {
     return String(t ?? "")
       .replace(/\r\n/g, "\n")
@@ -341,12 +506,13 @@
     const p = clean
       .replace(/\b([A-Za-z])\.([A-Za-z])\.(?:([A-Za-z])\.)?/g, (m) => m.replace(/\./g, DOT))
       .replace(/\b([A-Za-z]{1,8}(?:\s+al)?)\.,?/g, (m, w) => (ABBR.has(w.toLowerCase()) ? m.replace(/\./g, DOT) : m))
+      .replace(/\b([A-Z])\.(\s+[A-Z][a-z]{2,})/g, (_, g, sp) => g + DOT + sp)
       .replace(/\b([A-Z])\.(\s+[a-z]{3,})/g, (_, g, sp) => g + DOT + sp)
       .replace(/(\d)\.(\d)/g, (_, a, b) => a + DOT + b);
 
     const results = [];
     let last = 0;
-    const boundaryRe = /([.!?]["')\]]*)\s+(?=[A-Z0-9"(\[])/g;
+    const boundaryRe = /([.!?]["')\]]*(?:\s*\[\d+(?:[-–,]\d+)*\])?)\s+(?=[A-Z0-9"(\[]|(?:mRNA|rRNA|tRNA|cDNA|gRNA|siRNA|miRNA|p53|iPSC)\b)/g;
     let m;
     while ((m = boundaryRe.exec(p)) !== null) {
       const cut = m.index + m[1].length;
@@ -357,6 +523,28 @@
     const tail = p.slice(last).replace(new RegExp(DOT, "g"), ".").trim();
     if (tail) results.push(tail);
     return results;
+  }
+
+  function extractSubClauses(sentText) {
+    const clauses = [];
+    const splitRe = /(\s*;\s*|\s+-\s+|\s*,\s+(?=(?:whereas|while|although|though|however|yet|and\s+(?:this|these|the|our|their|it|in\s+vivo|in\s+vitro))\b))/gi;
+    let last = 0;
+    let m;
+    while ((m = splitRe.exec(sentText)) !== null) {
+      const seg = sentText.slice(last, m.index).trim();
+      const leadTrim = sentText.slice(last).search(/\S/);
+      const startOff = last + (leadTrim >= 0 ? leadTrim : 0);
+      const endOff = startOff + seg.length;
+      if (seg) clauses.push({ text: seg, charStart: startOff, charEnd: endOff });
+      last = m.index + m[0].length;
+    }
+    if (clauses.length > 0) {
+      const tail = sentText.slice(last).trim();
+      const leadTrim = sentText.slice(last).search(/\S/);
+      const startOff = last + (leadTrim >= 0 ? leadTrim : 0);
+      if (tail) clauses.push({ text: tail, charStart: startOff, charEnd: startOff + tail.length });
+    }
+    return clauses.filter((c) => tokenizeOffsets(c.text).length >= 6);
   }
 
   function isNoiseLine(t) {
@@ -410,7 +598,9 @@
           section: sentQuote ? "quote" : sec,
           text: st,
           toks,
-          wordCount: toks.length
+          wordCount: toks.length,
+          boilerplate: isBoilerplateSentence(st),
+          clauses: toks.length >= 14 ? extractSubClauses(st) : []
         });
       }
     }
@@ -456,9 +646,7 @@
 
     try {
       for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
-        if (onStatus) {
-          onStatus(`Reading PDF page ${pageNum} of ${totalPages}...`);
-        }
+        if (onStatus) onStatus(`Reading PDF page ${pageNum} of ${totalPages}...`);
         await yieldToUI();
 
         const page = await pdf.getPage(pageNum);
@@ -539,28 +727,35 @@
     throw new Error("Could not parse word/document.xml from .docx file.");
   }
 
-  // ==================== INVERTED-INDEX VERBATIM, PATCHWRITTEN & DEEP PARAPHRASE ENGINE ====================
+  // ==================== HYBRID LEXICAL + SEMANTIC VECTOR SIMILARITY ENGINE ====================
   function prepareCandidate(rawCand) {
-    const toks = rawCand.toks || tokenizeOffsets(rawCand.text);
+    const cleanText = stripInlineCitations(rawCand.text);
+    const toks = rawCand.toks || tokenizeOffsets(cleanText);
     const bg = new Map();
+    const trigrams = new Set();
+
     for (let j = 0; j < toks.length - 1; j++) {
       if (toks[j].stop && toks[j + 1].stop) continue;
-      const keys = new Set([
+      const keys = [
         `${toks[j].stem}|${toks[j + 1].stem}`,
         `${toks[j].concept}|${toks[j + 1].concept}`
-      ]);
-      for (const k of keys) {
+      ];
+      for (let kIdx = 0; kIdx < keys.length; kIdx++) {
+        const k = keys[kIdx];
         let arr = bg.get(k);
         if (!arr) {
           arr = [];
           bg.set(k, arr);
         }
-        if (arr.length < 8) arr.push(j);
+        if (arr.length < 8 && arr[arr.length - 1] !== j) arr.push(j);
+      }
+      if (j < toks.length - 2) {
+        trigrams.add(`${toks[j].stem}|${toks[j + 1].stem}|${toks[j + 2].stem}`);
       }
     }
 
     const concepts = [];
-    const conceptSet = new Set();
+    const conceptFreq = new Map();
     const specificConcepts = new Set();
     const prefixSet = new Set();
 
@@ -568,10 +763,8 @@
       const t = toks[j];
       if (t.stop) continue;
       if (t.norm.length >= 3 || /\d/.test(t.norm)) {
-        if (!conceptSet.has(t.concept)) {
-          conceptSet.add(t.concept);
-          concepts.push(t.concept);
-        }
+        if (!conceptFreq.has(t.concept)) concepts.push(t.concept);
+        conceptFreq.set(t.concept, (conceptFreq.get(t.concept) || 0) + 1);
         if (t.isSpecific) specificConcepts.add(t.concept);
         if (t.stem.length >= 5) prefixSet.add(t.stem.slice(0, 5));
       }
@@ -581,10 +774,14 @@
       ...rawCand,
       toks,
       bg,
+      trigrams,
       concepts,
-      conceptSet,
+      conceptSet: new Set(concepts),
+      conceptFreq,
       specificConcepts,
-      prefixSet
+      prefixSet,
+      char4: buildChar4GramVector(toks),
+      voice: extractVoiceSignature(cleanText, toks)
     };
   }
 
@@ -593,7 +790,7 @@
     for (let i = 0; i < rawPool.length - 1; i++) {
       const a = rawPool[i];
       const b = rawPool[i + 1];
-      if (a.title === b.title && a.db === b.db && a.text.length + b.text.length <= 520) {
+      if (a.title === b.title && a.db === b.db && a.text.length + b.text.length <= 540) {
         expandedPool.push({
           db: a.db,
           cat: a.cat,
@@ -615,15 +812,13 @@
       const c = prepareCandidate(expandedPool[idx]);
       pool[idx] = c;
 
-      if (!c.isWindow) {
-        for (const k of c.bg.keys()) {
-          let list = bigramInverted.get(k);
-          if (!list) {
-            list = [];
-            bigramInverted.set(k, list);
-          }
-          list.push(idx);
+      for (const k of c.bg.keys()) {
+        let list = bigramInverted.get(k);
+        if (!list) {
+          list = [];
+          bigramInverted.set(k, list);
         }
+        list.push(idx);
       }
 
       for (let s = 0; s < c.concepts.length; s++) {
@@ -640,35 +835,40 @@
       }
     }
 
-    const baseDocs = Math.max(rawPool.length, 10);
+    const baseDocs = Math.max(rawPool.length, 12);
     const idfMap = new Map();
     for (const [cid, df] of conceptDocFreq.entries()) {
-      const idf = 1.0 + Math.log((baseDocs + 1) / (df + 1));
-      idfMap.set(cid, idf);
+      idfMap.set(cid, 1.0 + Math.log((baseDocs + 1) / (df + 1)));
     }
 
     for (let idx = 0; idx < pool.length; idx++) {
       const c = pool[idx];
       let mass = 0;
-      for (let s = 0; s < c.concepts.length; s++) {
-        const cid = c.concepts[s];
-        const baseIdf = idfMap.get(cid) || 2.2;
-        mass += c.specificConcepts.has(cid) ? baseIdf * 1.25 : baseIdf * 0.85;
+      let normSq = 0;
+      const vec = new Map();
+      for (const [cid, tf] of c.conceptFreq.entries()) {
+        const baseIdf = idfMap.get(cid) || 2.3;
+        const w = (1 + Math.log(tf)) * (c.specificConcepts.has(cid) ? baseIdf * 1.3 : baseIdf * 0.8);
+        vec.set(cid, w);
+        normSq += w * w;
+        mass += c.specificConcepts.has(cid) ? baseIdf * 1.3 : baseIdf * 0.8;
       }
+      c.tfidfVec = { vec, norm: Math.sqrt(normSq) || 1e-6 };
       c.idfMass = Math.max(mass, 1e-6);
     }
 
     return { pool, bigramInverted, conceptInverted, idfMap, baseDocs };
   }
 
-  function tokensConceptMatch(qtTok, stTok) {
+  function tokensMatchTier(qtTok, stTok) {
     if (qtTok.norm === stTok.norm) return 2;
-    if (qtTok.stem === stTok.stem && qtTok.stem.length >= 3) return 1;
+    if (qtTok.stem === stTok.stem && qtTok.stem.length >= 3) return 2;
+    if (!qtTok.stop && !stTok.stop && fuzzyTokenDice(qtTok.norm, stTok.norm) >= 0.85) return 2;
     if (!qtTok.stop && !stTok.stop && qtTok.concept === stTok.concept) return 1;
     return 0;
   }
 
-  function alignPrepared(qText, qt, cand, minWords = 6) {
+  function alignPrepared(qText, qt, cand, minWords = 6, charOffsetBase = 0) {
     const st = cand.toks;
     if (qt.length < minWords || st.length < minWords) return null;
 
@@ -697,7 +897,7 @@
         const ep = [];
 
         while (qi < qt.length && sj < st.length) {
-          const mType = tokensConceptMatch(qt[qi], st[sj]);
+          const mType = tokensMatchTier(qt[qi], st[sj]);
           if (mType === 2) {
             mp.push(qi); ep.push(qi); qi++; sj++; misses = 0;
           } else if (mType === 1) {
@@ -706,7 +906,7 @@
             let bridged = false;
             for (const dq of [1, 2]) {
               for (const ds of [0, 1, 2]) {
-                if (qi + dq < qt.length && sj + ds < st.length && tokensConceptMatch(qt[qi + dq], st[sj + ds]) > 0) {
+                if (qi + dq < qt.length && sj + ds < st.length && tokensMatchTier(qt[qi + dq], st[sj + ds]) > 0) {
                   qi += dq; sj += ds; misses++; bridged = true; break;
                 }
               }
@@ -732,7 +932,10 @@
       if (bestPos && bestPos.length >= minWords) {
         for (let p = 0; p < bestPos.length; p++) cov[bestPos[p]] = 1;
         for (let p = 0; p < bestEx.length; p++) ex[bestEx[p]] = 1;
-        spans.push({ char_start: qt[bestPos[0]].start, char_end: qt[bestPos[bestPos.length - 1]].end });
+        spans.push({
+          char_start: charOffsetBase + qt[bestPos[0]].start,
+          char_end: charOffsetBase + qt[bestPos[bestPos.length - 1]].end
+        });
         i = bestEnd + 1;
       } else {
         i++;
@@ -748,10 +951,12 @@
     if (tot < minWords) return null;
 
     let coverage = tot / qt.length;
-    if (coverage >= 0.86 && totEx / tot >= 0.78) {
+    const exactRatio = totEx / Math.max(tot, 1);
+
+    if (coverage >= 0.85 && exactRatio >= 0.76) {
       tot = qt.length;
       coverage = 1.0;
-      spans = [{ char_start: 0, char_end: qText.length }];
+      spans = [{ char_start: charOffsetBase, char_end: charOffsetBase + qText.length }];
     }
 
     const termSet = new Set();
@@ -759,120 +964,59 @@
       if (cov[k] && !qt[k].stop && qt[k].norm.length >= 3) termSet.add(qt[k].norm);
     }
 
+    const isExactTier = exactRatio >= 0.74 && totEx >= minWords;
+
     return {
-      matchType: totEx / Math.max(tot, 1) >= 0.76 && totEx >= minWords ? "exact" : "patchwritten",
+      matchType: isExactTier ? "exact" : "paraphrased",
+      subMode: isExactTier ? "verbatim" : "mosaic-span",
       matchedWords: tot,
       similarity: Math.min(1.0, coverage),
+      lexicalScore: +(exactRatio * coverage).toFixed(2),
+      semanticScore: +Math.min(1.0, coverage * 0.95).toFixed(2),
       spans,
       terms: Array.from(termSet)
     };
   }
 
-  function scoreParaphraseCandidate(qt, qInfo, cand, idfMap, defaultIdf, coherentSourceKeys) {
-    let matchedIdf = 0;
-    let sharedConcepts = 0;
-    let sharedSpecific = 0;
-    const matchedNorms = [];
-
-    for (let i = 0; i < qInfo.uniqueConcepts.length; i++) {
-      const cid = qInfo.uniqueConcepts[i];
-      const w = qInfo.conceptWeights[i];
-      if (cand.conceptSet.has(cid)) {
-        matchedIdf += w;
-        sharedConcepts++;
-        if (qInfo.specificSet.has(cid)) sharedSpecific++;
-        const norms = qInfo.conceptToNorms.get(cid);
-        if (norms) matchedNorms.push(...norms);
-      } else {
-        const pref = qInfo.conceptPrefixes[i];
-        if (pref && cand.prefixSet.has(pref)) {
-          matchedIdf += w * 0.8;
-          sharedConcepts += 0.85;
-          if (qInfo.specificSet.has(cid)) sharedSpecific++;
-          const norms = qInfo.conceptToNorms.get(cid);
-          if (norms) matchedNorms.push(...norms);
-        }
-      }
-    }
-
-    const minReqConcepts = qInfo.uniqueConcepts.length <= 6 ? 3 : 4;
-    if (sharedConcepts < minReqConcepts) return null;
-
-    const srcKey = `${cand.db}::${cand.title}`;
-    const hasCoherence = coherentSourceKeys && coherentSourceKeys.has(srcKey);
-
-    if (sharedSpecific < 1 && sharedConcepts < 5 && !hasCoherence) return null;
-
-    const recallIdf = matchedIdf / qInfo.totalIdf;
-    const effectiveCandMass = cand.isWindow ? Math.max(qInfo.totalIdf, cand.idfMass * 0.62) : cand.idfMass;
-    const diceIdf = (2 * matchedIdf) / (qInfo.totalIdf + effectiveCandMass);
-
-    let score = 0.64 * recallIdf + 0.36 * diceIdf;
-    if (hasCoherence) score += 0.06;
-
-    const threshold = hasCoherence ? 0.41 : qInfo.uniqueConcepts.length <= 6 ? 0.48 : 0.43;
-    if (score < threshold || recallIdf < (hasCoherence ? 0.38 : 0.42)) return null;
-
-    const matchedConceptLookup = new Set();
-    for (let i = 0; i < qInfo.uniqueConcepts.length; i++) {
-      const cid = qInfo.uniqueConcepts[i];
-      const pref = qInfo.conceptPrefixes[i];
-      if (cand.conceptSet.has(cid) || (pref && cand.prefixSet.has(pref))) {
-        matchedConceptLookup.add(cid);
-      }
-    }
-
-    let firstChar = 0;
-    let lastChar = qt[qt.length - 1].end;
-    let coveredContent = 0;
-    let totalContent = 0;
-    for (let k = 0; k < qt.length; k++) {
-      if (!qt[k].stop) {
-        totalContent++;
-        if (matchedConceptLookup.has(qt[k].concept)) coveredContent++;
-      }
-    }
-
-    const estWords = Math.min(
-      qt.length,
-      Math.max(5, Math.round(qt.length * Math.min(1.0, Math.max(recallIdf, coveredContent / Math.max(totalContent, 1)) * 1.08)))
-    );
-
-    return {
-      matchType: "paraphrased",
-      matchedWords: estWords,
-      similarity: Math.min(0.96, score),
-      spans: [{ char_start: firstChar, char_end: lastChar }],
-      terms: Array.from(new Set(matchedNorms))
-    };
-  }
-
-  function buildQueryConceptInfo(qt, idfMap, baseDocs) {
+  function buildQuerySemanticProfile(rawText, qt, idfMap, baseDocs) {
     const defaultIdf = 1.0 + Math.log(baseDocs + 1);
     const uniqueConcepts = [];
     const conceptWeights = [];
     const conceptPrefixes = [];
     const specificSet = new Set();
     const conceptToNorms = new Map();
-    const seen = new Set();
+    const conceptFreq = new Map();
     let totalIdf = 0;
+
+    const trigrams = new Set();
+    for (let i = 0; i < qt.length - 2; i++) {
+      trigrams.add(`${qt[i].stem}|${qt[i + 1].stem}|${qt[i + 2].stem}`);
+    }
 
     for (let i = 0; i < qt.length; i++) {
       const t = qt[i];
       if (t.stop || (t.norm.length < 3 && !/\d/.test(t.norm))) continue;
       if (!conceptToNorms.has(t.concept)) conceptToNorms.set(t.concept, []);
       conceptToNorms.get(t.concept).push(t.norm);
+      conceptFreq.set(t.concept, (conceptFreq.get(t.concept) || 0) + 1);
+    }
 
-      if (!seen.has(t.concept)) {
-        seen.add(t.concept);
-        const rawIdf = idfMap.get(t.concept) ?? defaultIdf;
-        const w = t.isSpecific ? rawIdf * 1.25 : rawIdf * 0.85;
-        uniqueConcepts.push(t.concept);
-        conceptWeights.push(w);
-        conceptPrefixes.push(t.stem.length >= 5 ? t.stem.slice(0, 5) : "");
-        if (t.isSpecific) specificSet.add(t.concept);
-        totalIdf += w;
-      }
+    let normSq = 0;
+    const vec = new Map();
+    for (const [cid, tf] of conceptFreq.entries()) {
+      const isSpec = qt.some((t) => t.concept === cid && t.isSpecific);
+      const rawIdf = idfMap.get(cid) ?? defaultIdf;
+      const idfW = isSpec ? rawIdf * 1.3 : rawIdf * 0.8;
+      const tfidfW = (1 + Math.log(tf)) * idfW;
+      vec.set(cid, tfidfW);
+      normSq += tfidfW * tfidfW;
+
+      uniqueConcepts.push(cid);
+      conceptWeights.push(idfW);
+      const sampleTok = qt.find((t) => t.concept === cid);
+      conceptPrefixes.push(sampleTok && sampleTok.stem.length >= 5 ? sampleTok.stem.slice(0, 5) : "");
+      if (isSpec) specificSet.add(cid);
+      totalIdf += idfW;
     }
 
     return {
@@ -882,140 +1026,247 @@
       specificSet,
       conceptToNorms,
       totalIdf: Math.max(totalIdf, 1e-6),
-      defaultIdf
+      tfidfVec: { vec, norm: Math.sqrt(normSq) || 1e-6 },
+      char4: buildChar4GramVector(qt),
+      voice: extractVoiceSignature(rawText, qt),
+      trigrams,
+      boilerplate: isBoilerplateSentence(rawText)
     };
   }
 
-  // ==================== PARAPHRASE-RESILIENT 5-DATABASE SEARCH PLANNER ====================
-  function extractDomainAnchors(text) {
-    const words = text.match(/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/g) || [];
+  function scoreSemanticParaphrase(qText, qt, qProf, cand, coherentSourceKeys, charOffsetBase = 0) {
+    if (qProf.boilerplate) return null;
+
+    let matchedIdf = 0;
+    let sharedConcepts = 0;
+    let sharedSpecific = 0;
+    let exactStemHits = 0;
+    const matchedNorms = [];
+    const matchedConceptSet = new Set();
+
+    const candStems = new Set(cand.toks.filter((t) => !t.stop).map((t) => t.stem));
+
+    for (let i = 0; i < qProf.uniqueConcepts.length; i++) {
+      const cid = qProf.uniqueConcepts[i];
+      const w = qProf.conceptWeights[i];
+      if (cand.conceptSet.has(cid)) {
+        matchedIdf += w;
+        sharedConcepts++;
+        matchedConceptSet.add(cid);
+        if (qProf.specificSet.has(cid)) sharedSpecific++;
+        const norms = qProf.conceptToNorms.get(cid) || [];
+        matchedNorms.push(...norms);
+        if (norms.some((n) => candStems.has(stem(n)))) exactStemHits++;
+      } else {
+        const pref = qProf.conceptPrefixes[i];
+        if (pref && cand.prefixSet.has(pref)) {
+          matchedIdf += w * 0.82;
+          sharedConcepts += 0.85;
+          matchedConceptSet.add(cid);
+          if (qProf.specificSet.has(cid)) sharedSpecific++;
+          const norms = qProf.conceptToNorms.get(cid) || [];
+          matchedNorms.push(...norms);
+        }
+      }
+    }
+
+    const minReqConcepts = qProf.uniqueConcepts.length <= 6 ? 3 : 4;
+    if (sharedConcepts < minReqConcepts) return null;
+
+    const srcKey = `${cand.db}::${cand.title}`;
+    const hasCoherence = Boolean(coherentSourceKeys && coherentSourceKeys.has(srcKey));
+
+    if (sharedSpecific < 2 || exactStemHits < 2) {
+      return null;
+    }
+
+    const recallIdf = matchedIdf / qProf.totalIdf;
+    const conceptCosine = cosineMapVectors(qProf.tfidfVec, cand.tfidfVec);
+    const char4Cosine = cosineMapVectors(qProf.char4, cand.char4);
+
+    let voiceFlipBonus = 0;
+    if (qProf.voice.isPassive !== cand.voice.isPassive) {
+      let crossHits = 0;
+      for (const hc of qProf.voice.headConcepts) {
+        if (cand.voice.tailConcepts.has(hc)) crossHits++;
+      }
+      for (const tc of qProf.voice.tailConcepts) {
+        if (cand.voice.headConcepts.has(tc)) crossHits++;
+      }
+      if (crossHits >= 1) voiceFlipBonus = 0.055;
+    }
+
+    const semanticScore = cand.isWindow
+      ? 0.56 * recallIdf + 0.28 * Math.min(1, conceptCosine * 1.22) + 0.16 * Math.min(1, char4Cosine * 1.18) + voiceFlipBonus + (hasCoherence ? 0.035 : 0)
+      : 0.45 * recallIdf + 0.35 * conceptCosine + 0.20 * char4Cosine + voiceFlipBonus + (hasCoherence ? 0.035 : 0);
+
+    const minScore = hasCoherence ? 0.49 : qProf.uniqueConcepts.length <= 6 ? 0.53 : 0.51;
+    if (semanticScore < minScore || recallIdf < (hasCoherence ? 0.45 : 0.47)) return null;
+
+    let firstTok = -1;
+    let lastTok = -1;
+    for (let k = 0; k < qt.length; k++) {
+      if (!qt[k].stop && matchedConceptSet.has(qt[k].concept)) {
+        if (firstTok === -1) firstTok = k;
+        lastTok = k;
+      }
+    }
+    const spanStart = firstTok >= 0 ? charOffsetBase + qt[firstTok].start : charOffsetBase;
+    const spanEnd = lastTok >= 0 ? charOffsetBase + qt[lastTok].end : charOffsetBase + qText.length;
+
+    let sharedTri = 0;
+    for (const tr of qProf.trigrams) {
+      if (cand.trigrams.has(tr)) sharedTri++;
+    }
+    const triRatio = qProf.trigrams.size > 0 ? sharedTri / qProf.trigrams.size : 0;
+    const isExact = triRatio >= 0.65 && exactStemHits >= 5;
+
+    const estWords = Math.min(
+      qt.length,
+      Math.max(5, Math.round(qt.length * Math.min(1.0, Math.max(recallIdf, semanticScore) * 1.05)))
+    );
+
+    return {
+      matchType: isExact ? "exact" : "paraphrased",
+      subMode: voiceFlipBonus > 0 ? "voice-flip-semantic" : "semantic-paraphrase",
+      matchedWords: estWords,
+      similarity: Math.min(0.97, semanticScore),
+      lexicalScore: +Math.min(1.0, exactStemHits / Math.max(qProf.uniqueConcepts.length, 1)).toFixed(2),
+      semanticScore: +Math.min(0.99, Math.max(conceptCosine, recallIdf)).toFixed(2),
+      spans: [{ char_start: spanStart, char_end: spanEnd }],
+      terms: Array.from(new Set(matchedNorms))
+    };
+  }
+
+  // ==================== PER-SENTENCE MULTI-SOURCE (MOSAIC) SEARCH PLANNER ====================
+  function buildSentenceProbe(rawSentText) {
+    const clean = stripInlineCitations(rawSentText);
+    const words = clean.match(/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/g) || [];
+    if (words.length < 6 || isBoilerplateSentence(clean)) return null;
+
+    let bestWin = "";
+    let bestWinScore = -1;
+    const winLen = Math.min(6, words.length);
+    for (let i = 0; i <= words.length - winLen; i++) {
+      const slice = words.slice(i, i + winLen);
+      let sc = 0;
+      for (let k = 0; k < slice.length; k++) {
+        const w = slice[k];
+        const low = w.toLowerCase();
+        if (STOP.has(low)) sc -= 0.4;
+        else if (PARAPHRASE_VOLATILE.has(low)) sc += 0.3;
+        else {
+          sc += 1.6 + Math.min(w.length, 10) * 0.12;
+          if (i + k > 0 && /^[A-Z]/.test(w)) sc += 1.5;
+        }
+      }
+      if (sc > bestWinScore) {
+        bestWinScore = sc;
+        bestWin = slice.join(" ");
+      }
+    }
+
     const hardAnchors = [];
-    const domainNouns = [];
+    const domainTerms = [];
     const seen = new Set();
 
     for (let i = 0; i < words.length; i++) {
       const w = words[i];
       const low = w.toLowerCase();
-      const clean = low.replace(/-/g, "");
-      if (STOP.has(low) || PARAPHRASE_VOLATILE.has(low) || PARAPHRASE_VOLATILE.has(clean)) continue;
-      if (clean.length < 4 && !/[A-Z]{2,}/.test(w)) continue;
-      if (/^\d+$/.test(clean)) continue;
-      if (seen.has(clean)) continue;
-      seen.add(clean);
+      const cleanW = low.replace(/-/g, "");
+      if (STOP.has(low) || PARAPHRASE_VOLATILE.has(low) || PARAPHRASE_VOLATILE.has(cleanW)) continue;
+      if (cleanW.length < 4 && !/[A-Z]{2,}/.test(w)) continue;
+      if (/^\d+$/.test(cleanW)) continue;
+      if (seen.has(cleanW)) continue;
+      seen.add(cleanW);
 
-      if ((i > 0 && /^[A-Z]/.test(w)) || (/-/.test(w) && !/induced|based|related/i.test(w))) {
+      if ((i > 0 && /^[A-Z]/.test(w)) || (/-/.test(w) && !/induced|based|related|mediated/i.test(w))) {
         hardAnchors.push(w.replace(/-(?:induced|based|mediated)$/i, ""));
       } else {
-        domainNouns.push(w);
+        domainTerms.push(w);
       }
     }
 
-    return { hardAnchors, domainNouns };
+    const naturalWikiTerms = [...hardAnchors.slice(0, 2), ...domainTerms.slice(0, 2)].slice(0, 3);
+
+    domainTerms.sort((a, b) => b.length - a.length);
+    const orderedAnchors = [...hardAnchors.slice(0, 2), ...domainTerms].slice(0, 4);
+    if (orderedAnchors.length < 2 && words.length < 8) return null;
+
+    const anchorQuery =
+      orderedAnchors.length >= 2
+        ? orderedAnchors.join(" ")
+        : words.filter((w) => !STOP.has(w.toLowerCase())).slice(0, 4).join(" ");
+
+    const specificity =
+      hardAnchors.length * 2.4 +
+      domainTerms.filter((w) => w.length >= 7).length * 1.3 +
+      Math.min(words.length, 22) * 0.1;
+
+    return {
+      specificity,
+      phrase: bestWin,
+      anchorQuery,
+      wikiQuery: naturalWikiTerms.length >= 2 ? naturalWikiTerms.join(" ") : orderedAnchors.slice(0, 3).join(" ") || anchorQuery,
+      naturalQuery: clean.split(/\s+/).slice(0, 16).join(" ")
+    };
   }
 
-  function buildSearchPlan(sentences) {
-    const eligible = sentences.filter((s) => {
-      if (s.wordCount < 6) return false;
-      if (/@|http|doi\.org|copyright|all rights reserved/i.test(s.text)) return false;
-      return true;
-    });
+  function buildMosaicSearchPlan(sentences) {
+    const probes = [];
+    const seenAnchorKeys = new Set();
 
-    const maxSample = 80;
-    let sampled = eligible;
-    if (eligible.length > maxSample) {
-      sampled = [];
-      const step = eligible.length / maxSample;
-      for (let i = 0; i < maxSample; i++) {
-        sampled.push(eligible[Math.floor(i * step)]);
+    for (let i = 0; i < sentences.length; i++) {
+      const s = sentences[i];
+      if (s.wordCount < 6 || s.boilerplate) continue;
+
+      const units = s.clauses && s.clauses.length >= 2 ? [s.text, ...s.clauses.map((c) => c.text)] : [s.text];
+      for (let u = 0; u < units.length; u++) {
+        const p = buildSentenceProbe(units[u]);
+        if (!p) continue;
+        const dedupKey = p.anchorQuery.toLowerCase();
+        if (seenAnchorKeys.has(dedupKey)) continue;
+        seenAnchorKeys.add(dedupKey);
+        probes.push({ ...p, sentenceIndex: s.index, paragraphIndex: s.paragraphIndex });
       }
     }
 
-    const phrases = [];
-    const seenP = new Set();
-    const phraseStep = Math.max(1, Math.floor(sampled.length / 5));
-    for (let idx = 0; idx < sampled.length && phrases.length < 4; idx += phraseStep) {
-      const words = sampled[idx].text.match(/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/g) || [];
-      if (words.length >= 6) {
-        const p1 = words.slice(0, 6).join(" ");
-        if (!seenP.has(p1.toLowerCase())) {
-          seenP.add(p1.toLowerCase());
-          phrases.push(p1);
-        }
-      }
-    }
-
-    const anchorQueries = [];
-    const seenAQ = new Set();
-    const winStep = Math.max(1, Math.floor(sampled.length / 5));
-    for (let idx = 0; idx < sampled.length; idx += winStep) {
-      const winText = sampled
-        .slice(idx, idx + 3)
-        .map((s) => s.text)
-        .join(" ");
-      const { hardAnchors, domainNouns } = extractDomainAnchors(winText);
-      const combined = [...hardAnchors.slice(0, 3), ...domainNouns.slice(0, 4)].slice(0, 5);
-      if (combined.length >= 2) {
-        const qStr = combined.join(" ");
-        const key = combined.slice(0, 3).join(" ").toLowerCase();
-        if (!seenAQ.has(key)) {
-          seenAQ.add(key);
-          anchorQueries.push(qStr);
-        }
-      }
-    }
-
-    const globalFreq = new Map();
-    const globalHard = [];
-    const seenGH = new Set();
-    sampled.forEach((s) => {
-      const { hardAnchors, domainNouns } = extractDomainAnchors(s.text);
-      hardAnchors.forEach((h) => {
-        const k = h.toLowerCase();
-        if (!seenGH.has(k) && !/\d/.test(h)) {
-          seenGH.add(k);
-          globalHard.push(h);
-        }
+    let selected = probes;
+    const maxEpmc = 18;
+    if (probes.length > maxEpmc) {
+      const byPara = new Map();
+      probes.forEach((p) => {
+        if (!byPara.has(p.paragraphIndex)) byPara.set(p.paragraphIndex, []);
+        byPara.get(p.paragraphIndex).push(p);
       });
-      domainNouns.forEach((d) => {
-        const k = d.toLowerCase();
-        globalFreq.set(k, (globalFreq.get(k) || 0) + 1);
-      });
-    });
+      byPara.forEach((arr) => arr.sort((a, b) => b.specificity - a.specificity));
 
-    const topRecurring = Array.from(globalFreq.entries())
-      .sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)
-      .map(([w]) => w);
-
-    if (globalHard.length + topRecurring.length >= 3) {
-      const sig1 = [...topRecurring.slice(0, 2), ...globalHard.slice(0, 3)].slice(0, 5).join(" ");
-      if (sig1) anchorQueries.unshift(sig1);
-      const sig2 = topRecurring.slice(0, 5).join(" ");
-      if (sig2 && sig2 !== sig1) anchorQueries.push(sig2);
+      const picked = [];
+      const pickedSet = new Set();
+      const paraKeys = Array.from(byPara.keys());
+      const step = Math.max(1, Math.ceil(paraKeys.length / maxEpmc));
+      for (let k = 0; k < paraKeys.length && picked.length < maxEpmc; k += step) {
+        const topP = byPara.get(paraKeys[k])[0];
+        if (topP) {
+          picked.push(topP);
+          pickedSet.add(topP);
+        }
+      }
+      const rest = [...probes].sort((a, b) => b.specificity - a.specificity);
+      for (const p of rest) {
+        if (picked.length >= maxEpmc) break;
+        if (!pickedSet.has(p)) picked.push(p);
+      }
+      selected = picked;
     }
 
-    const scored = [];
-    const seenK = new Set();
-    sampled.forEach((s) => {
-      const { hardAnchors, domainNouns } = extractDomainAnchors(s.text);
-      const anchors = [...hardAnchors, ...domainNouns];
-      if (anchors.length < 2) return;
-      const sc = hardAnchors.length * 2.2 + domainNouns.filter((w) => w.length >= 7).length * 1.4 + Math.min(s.wordCount, 24) * 0.1;
-      const kk = anchors.slice(0, 3).join(" ").toLowerCase();
-      if (kk && !seenK.has(kk)) {
-        seenK.add(kk);
-        scored.push({
-          sc,
-          keywords: anchors.slice(0, 4).join(" "),
-          natural: s.text.split(/\s+/).slice(0, 14).join(" ")
-        });
-      }
-    });
-
-    scored.sort((a, b) => b.sc - a.sc);
+    const ranked = [...selected].sort((a, b) => b.specificity - a.specificity);
     return {
-      phrases: phrases.slice(0, 3),
-      anchorQueries: Array.from(new Set(anchorQueries)).slice(0, 4),
-      topQueries: scored.slice(0, 5)
+      epmcProbes: selected.slice(0, 18),
+      crossrefProbes: selected.slice(0, 14),
+      wikiProbes: ranked.slice(0, 6),
+      pubmedProbes: ranked.slice(0, 6),
+      pmcPhraseProbes: ranked.slice(0, 4)
     };
   }
 
@@ -1040,23 +1291,21 @@
   }
 
   async function queryOnlineDatabases(sentences, signal, onStep) {
-    const plan = buildSearchPlan(sentences);
+    const plan = buildMosaicSearchPlan(sentences);
     const allWorks = [];
     const byDb = {};
+    const discoveredPmcIds = new Set();
     const countWork = (dbName) => { byDb[dbName] = (byDb[dbName] || 0) + 1; };
 
-    onStep(28, "Querying Europe PMC, CrossRef & Wikipedia...");
-    const parallel = [];
+    onStep(26, `Querying ${plan.epmcProbes.length} sentence probes across Europe PMC, CrossRef & Wikipedia...`);
 
-    const epmcQueries = Array.from(
-      new Set([...plan.anchorQueries.slice(0, 3), ...plan.topQueries.slice(0, 3).map((q) => q.keywords)])
-    ).slice(0, 5);
+    const fastTasks = [];
 
-    for (const eq of epmcQueries) {
-      parallel.push((async () => {
+    for (const p of plan.epmcProbes) {
+      fastTasks.push(async () => {
         try {
           const r = await fetchBounded(
-            `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(eq)}&resultType=core&pageSize=6&format=json`,
+            `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(p.anchorQuery)}&resultType=core&pageSize=4&format=json`,
             signal,
             5500
           );
@@ -1065,6 +1314,9 @@
             for (const it of d?.resultList?.result || []) {
               const title = stripHtml(it.title);
               const abs = stripHtml(it.abstractText);
+              if (it.pmcid && it.inEPMC === "Y") {
+                discoveredPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
+              }
               if (title || abs) {
                 const url = it.doi ? `https://doi.org/${it.doi}` : it.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${it.pmid}/` : "";
                 allWorks.push({ db: "Europe PMC", title, authors: it.authorString || "", url, text: `${title}. ${abs}` });
@@ -1072,14 +1324,40 @@
             }
           }
         } catch (_) {}
-      })());
+      });
+
+      if (p.phrase && p.phrase.split(/\s+/).length >= 5) {
+        fastTasks.push(async () => {
+          try {
+            const r = await fetchBounded(
+              `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent('"' + p.phrase + '"')}&resultType=core&pageSize=3&format=json`,
+              signal,
+              5000
+            );
+            if (r.ok) {
+              const d = await r.json();
+              for (const it of d?.resultList?.result || []) {
+                const title = stripHtml(it.title);
+                const abs = stripHtml(it.abstractText);
+                if (it.pmcid) {
+                  discoveredPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
+                }
+                if (title || abs) {
+                  const url = it.doi ? `https://doi.org/${it.doi}` : it.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${it.pmid}/` : "";
+                  allWorks.push({ db: "Europe PMC", title, authors: it.authorString || "", url, text: `${title}. ${abs}` });
+                }
+              }
+            }
+          } catch (_) {}
+        });
+      }
     }
 
-    for (const q of plan.topQueries.slice(0, 5)) {
-      parallel.push((async () => {
+    for (const p of plan.crossrefProbes) {
+      fastTasks.push(async () => {
         try {
           const r = await fetchBounded(
-            `https://api.crossref.org/works?query=${encodeURIComponent(q.natural)}&rows=5&select=DOI,title,abstract,author,URL`,
+            `https://api.crossref.org/works?query=${encodeURIComponent(p.naturalQuery)}&rows=4&select=DOI,title,abstract,author,URL`,
             signal,
             5500
           );
@@ -1101,77 +1379,84 @@
             }
           }
         } catch (_) {}
-      })());
+      });
     }
 
-    for (const q of plan.topQueries.slice(0, 3)) {
-      parallel.push((async () => {
+    const wikiTitles = new Set();
+    for (const p of plan.wikiProbes) {
+      fastTasks.push(async () => {
         try {
-          const wikiTerm = q.keywords.split(/\s+/).slice(0, 3).join(" ");
           const sr = await fetchBounded(
-            `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(wikiTerm)}&srlimit=2&format=json&origin=*`,
+            `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(p.wikiQuery)}&srlimit=2&format=json&origin=*`,
             signal,
             5000
           );
           if (sr.ok) {
             const sd = await sr.json();
-            const titles = (sd?.query?.search || []).map((h) => h.title).filter(Boolean).slice(0, 2);
-            if (titles.length) {
-              const er = await fetchBounded(
-                `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=${encodeURIComponent(titles.join("|"))}&format=json&origin=*`,
-                signal,
-                5500
-              );
-              if (er.ok) {
-                const ed = await er.json();
-                Object.values(ed?.query?.pages || {}).forEach((pg) => {
-                  if (pg.title && pg.extract) {
-                    allWorks.push({
-                      db: "Wikipedia",
-                      title: `Wikipedia — ${pg.title}`,
-                      authors: "Wikipedia Contributors",
-                      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(pg.title.replace(/ /g, "_"))}`,
-                      text: pg.extract.slice(0, 40000)
-                    });
-                  }
-                });
-              }
-            }
+            (sd?.query?.search || []).slice(0, 2).forEach((h) => {
+              if (h.title) wikiTitles.add(h.title);
+            });
           }
         } catch (_) {}
-      })());
+      });
     }
 
-    await Promise.all(parallel);
+    const pmids = new Set();
+    const pubmedLoopPromise = (async () => {
+      for (const p of plan.pubmedProbes.slice(0, 5)) {
+        if (signal.aborted) return;
+        try {
+          await sleep(340);
+          const r = await fetchBounded(
+            `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&sort=relevance&term=${encodeURIComponent(p.anchorQuery)}&retmax=5&retmode=json`,
+            signal,
+            4500
+          );
+          if (r.ok) {
+            const d = await r.json();
+            (d?.esearchresult?.idlist || []).forEach((id) => pmids.add(id));
+          }
+        } catch (_) {}
+      }
+    })();
+
+    await Promise.all([runPool(fastTasks, 8), pubmedLoopPromise]);
     if (signal.aborted) throw new Error("Scan cancelled.");
 
-    onStep(54, "Searching NCBI PubMed (37M abstracts, relevance-ranked)...");
-    const pmids = new Set();
-    const pubmedTerms = Array.from(
-      new Set([...plan.anchorQueries.slice(0, 3), ...plan.topQueries.slice(0, 2).map((q) => q.keywords)])
-    ).slice(0, 4);
+    onStep(58, "Fetching matched Wikipedia & PubMed records...");
 
-    for (const term of pubmedTerms) {
-      if (signal.aborted) throw new Error("Scan cancelled.");
+    if (wikiTitles.size > 0) {
+      const titlesArr = Array.from(wikiTitles).slice(0, 8);
       try {
-        await sleep(350);
-        const r = await fetch(
-          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&sort=relevance&term=${encodeURIComponent(term)}&retmax=6&retmode=json`,
-          { signal }
+        const er = await fetchBounded(
+          `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=${encodeURIComponent(titlesArr.join("|"))}&format=json&origin=*`,
+          signal,
+          4500
         );
-        if (r.ok) {
-          const d = await r.json();
-          (d?.esearchresult?.idlist || []).forEach((id) => pmids.add(id));
+        if (er.ok) {
+          const ed = await er.json();
+          Object.values(ed?.query?.pages || {}).forEach((pg) => {
+            if (pg.title && pg.extract) {
+              allWorks.push({
+                db: "Wikipedia",
+                title: `Wikipedia — ${pg.title}`,
+                authors: "Wikipedia Contributors",
+                url: `https://en.wikipedia.org/wiki/${encodeURIComponent(pg.title.replace(/ /g, "_"))}`,
+                text: pg.extract.slice(0, 42000)
+              });
+            }
+          });
         }
       } catch (_) {}
     }
 
     if (pmids.size > 0) {
       try {
-        await sleep(350);
-        const ef = await fetch(
-          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=${Array.from(pmids).slice(0, 14).join(",")}&retmode=xml`,
-          { signal }
+        await sleep(340);
+        const ef = await fetchBounded(
+          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=${Array.from(pmids).slice(0, 24).join(",")}&retmode=xml`,
+          signal,
+          5500
         );
         if (ef.ok) {
           const xml = new DOMParser().parseFromString(await ef.text(), "text/xml");
@@ -1198,34 +1483,32 @@
       } catch (_) {}
     }
 
-    onStep(74, "Searching PubMed Central Full-Text (10.5M articles)...");
-    const pmcids = new Set();
-    const pmcQueries = [
-      ...plan.phrases.slice(0, 2).map((ph) => `"${ph}"`),
-      ...plan.anchorQueries.slice(0, 2)
-    ];
-
-    for (const pq of pmcQueries) {
+    onStep(76, "Fetching PubMed Central Full-Text body paragraphs...");
+    for (const p of plan.pmcPhraseProbes.slice(0, 3)) {
       if (signal.aborted) throw new Error("Scan cancelled.");
+      if (discoveredPmcIds.size >= 10) break;
       try {
-        await sleep(350);
-        const r = await fetch(
-          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pmc&sort=relevance&term=${encodeURIComponent(pq)}&retmax=3&retmode=json`,
-          { signal }
+        await sleep(340);
+        const qTerm = p.phrase ? `"${p.phrase}"` : p.anchorQuery;
+        const r = await fetchBounded(
+          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pmc&sort=relevance&term=${encodeURIComponent(qTerm)}&retmax=3&retmode=json`,
+          signal,
+          5500
         );
         if (r.ok) {
           const d = await r.json();
-          (d?.esearchresult?.idlist || []).forEach((id) => pmcids.add(id));
+          (d?.esearchresult?.idlist || []).forEach((id) => discoveredPmcIds.add(String(id).replace(/^PMC/i, "")));
         }
       } catch (_) {}
     }
 
-    if (pmcids.size > 0) {
+    if (discoveredPmcIds.size > 0) {
       try {
-        await sleep(350);
-        const ef = await fetch(
-          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${Array.from(pmcids).slice(0, 6).join(",")}&retmode=xml`,
-          { signal }
+        await sleep(340);
+        const ef = await fetchBounded(
+          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${Array.from(discoveredPmcIds).slice(0, 8).join(",")}&retmode=xml`,
+          signal,
+          7500
         );
         if (ef.ok) {
           const xml = new DOMParser().parseFromString(await ef.text(), "text/xml");
@@ -1237,16 +1520,21 @@
               if (aid.getAttribute("pub-id-type") === "pmc") pmc = aid.textContent.trim();
               if (aid.getAttribute("pub-id-type") === "doi") doi = aid.textContent.trim();
             });
+            const authors = Array.from(art.getElementsByTagName("surname"))
+              .slice(0, 4)
+              .map((n) => n.textContent.trim())
+              .filter(Boolean)
+              .join(", ");
             const paras = Array.from(art.getElementsByTagName("p"))
               .map((p) => p.textContent.replace(/\s+/g, " ").trim())
               .filter((t) => t.split(/\s+/).length >= 6)
-              .slice(0, 85);
+              .slice(0, 120);
             if (paras.length) {
               allWorks.push({
                 db: "PMC Full-Text",
                 title,
-                authors: "",
-                url: pmc ? `https://pmc.ncbi.nlm.nih.gov/articles/PMC${pmc.replace(/^PMC/, "")}/` : doi ? `https://doi.org/${doi}` : "",
+                authors,
+                url: pmc ? `https://pmc.ncbi.nlm.nih.gov/articles/PMC${pmc.replace(/^PMC/i, "")}/` : doi ? `https://doi.org/${doi}` : "",
                 text: paras.join("\n")
               });
             }
@@ -1267,170 +1555,168 @@
     return { works: deduped, byDb };
   }
 
-  async function alignDocumentSentences(parsedSentences, rawCandidatePool, minW, surname, signal, setStep) {
-    const { pool, bigramInverted, conceptInverted, idfMap, baseDocs } = buildInvertedCandidateIndex(rawCandidatePool);
-    const conceptHitsScratch = new Uint16Array(pool.length);
-    const touchedCands = [];
+  // ==================== INDEPENDENT SENTENCE & SUB-CLAUSE MOSAIC ALIGNMENT ====================
+  function evaluateSingleSegment(segText, segToks, charOffsetBase, indexData, minW, surname, coherentSourceKeys, conceptHitsScratch) {
+    if (segToks.length < minW) return null;
+    const { pool, bigramInverted, conceptInverted, idfMap, baseDocs } = indexData;
+
     const bigramCandSet = new Set();
+    for (let i = 0; i < segToks.length - 1; i++) {
+      if (segToks[i].stop && segToks[i + 1].stop) continue;
+      const l1 = bigramInverted.get(`${segToks[i].stem}|${segToks[i + 1].stem}`);
+      if (l1) for (let k = 0; k < l1.length; k++) bigramCandSet.add(l1[k]);
+      const l2 = bigramInverted.get(`${segToks[i].concept}|${segToks[i + 1].concept}`);
+      if (l2) for (let k = 0; k < l2.length; k++) bigramCandSet.add(l2[k]);
+    }
+
+    let best = null;
+    let bestRank = 0;
+
+    for (const cIdx of bigramCandSet) {
+      const cand = pool[cIdx];
+      if (cand.isWindow) continue;
+      const al = alignPrepared(segText, segToks, cand, minW, charOffsetBase);
+      if (al) {
+        const rank = al.similarity + (al.matchType === "exact" ? 0.16 : 0.05);
+        if (rank > bestRank) {
+          bestRank = rank;
+          const isSelf =
+            cand.cat === "My Published Papers" ||
+            (surname.length >= 3 && cand.authors.toLowerCase().includes(surname));
+          best = {
+            ...al,
+            matchType: isSelf ? "self" : al.matchType,
+            matchedWords: al.similarity >= 0.99 ? segToks.length : Math.min(segToks.length, al.matchedWords),
+            db: cand.db,
+            title: cand.title,
+            authors: cand.authors,
+            url: cand.url,
+            matchedText: cand.text
+          };
+          if (al.similarity >= 0.99 && al.matchType === "exact") break;
+        }
+      }
+    }
+
+    const qProf = buildQuerySemanticProfile(segText, segToks, idfMap, baseDocs);
+
+    if ((!best || bestRank < 0.74) && qProf.uniqueConcepts.length >= 3 && !qProf.boilerplate) {
+      const touched = [];
+      for (let i = 0; i < qProf.uniqueConcepts.length; i++) {
+        const list = conceptInverted.get(qProf.uniqueConcepts[i]);
+        if (list) {
+          for (let k = 0; k < list.length; k++) {
+            const cIdx = list[k];
+            if (conceptHitsScratch[cIdx] === 0) touched.push(cIdx);
+            conceptHitsScratch[cIdx]++;
+          }
+        }
+      }
+
+      for (let k = 0; k < touched.length; k++) {
+        const cIdx = touched[k];
+        const hits = conceptHitsScratch[cIdx];
+        conceptHitsScratch[cIdx] = 0;
+        if (hits < 2) continue;
+
+        const cand = pool[cIdx];
+        const ps = scoreSemanticParaphrase(segText, segToks, qProf, cand, coherentSourceKeys, charOffsetBase);
+        if (ps && ps.similarity > bestRank) {
+          bestRank = ps.similarity;
+          const isSelf =
+            cand.cat === "My Published Papers" ||
+            (surname.length >= 3 && cand.authors.toLowerCase().includes(surname));
+          best = {
+            ...ps,
+            matchType: isSelf ? "self" : ps.matchType,
+            matchedWords: Math.min(segToks.length, ps.matchedWords),
+            db: cand.db,
+            title: cand.title,
+            authors: cand.authors,
+            url: cand.url,
+            matchedText: cand.text
+          };
+        }
+      }
+    }
+
+    return best;
+  }
+
+  async function alignDocumentSentences(parsedSentences, rawCandidatePool, minW, surname, signal, setStep) {
+    const indexData = buildInvertedCandidateIndex(rawCandidatePool);
+    const conceptHitsScratch = new Uint16Array(indexData.pool.length);
     const matches = {};
     const coherentSourceKeys = new Set();
     const totalSents = parsedSentences.length;
-    const unmatchedQueue = [];
+    const unmatchedIndices = [];
 
     for (let sPos = 0; sPos < totalSents; sPos++) {
-      if (sPos > 0 && sPos % 45 === 0) {
+      if (sPos > 0 && sPos % 40 === 0) {
         if (signal?.aborted) throw new Error("Scan cancelled.");
         if (setStep) {
-          const pct = 87 + Math.round((sPos / Math.max(totalSents, 1)) * 10);
-          setStep(pct, `Aligning & checking paraphrase (${sPos.toLocaleString()} / ${totalSents.toLocaleString()})...`);
+          const pct = 86 + Math.round((sPos / Math.max(totalSents, 1)) * 11);
+          setStep(pct, `Scoring sentence & semantic similarity (${sPos.toLocaleString()} / ${totalSents.toLocaleString()})...`);
         }
         await yieldToUI();
       }
 
       const s = parsedSentences[sPos];
       if (s.wordCount < minW) continue;
+      const cleanSent = stripInlineCitations(s.text);
+      if (tokenizeOffsets(cleanSent).length < minW) continue;
+
       const qt = s.toks || tokenizeOffsets(s.text);
-      if (qt.length < minW) continue;
+      const wholeMatch = evaluateSingleSegment(s.text, qt, 0, indexData, minW, surname, null, conceptHitsScratch);
 
-      bigramCandSet.clear();
-      for (let i = 0; i < qt.length - 1; i++) {
-        if (qt[i].stop && qt[i + 1].stop) continue;
-        const l1 = bigramInverted.get(`${qt[i].stem}|${qt[i + 1].stem}`);
-        if (l1) for (let k = 0; k < l1.length; k++) bigramCandSet.add(l1[k]);
-        const l2 = bigramInverted.get(`${qt[i].concept}|${qt[i + 1].concept}`);
-        if (l2) for (let k = 0; k < l2.length; k++) bigramCandSet.add(l2[k]);
-      }
+      if (s.clauses && s.clauses.length >= 2 && (!wholeMatch || wholeMatch.similarity < 0.68)) {
+        const clauseHits = [];
+        for (const cl of s.clauses) {
+          const clToks = tokenizeOffsets(cl.text);
+          if (clToks.length < minW) continue;
+          const cm = evaluateSingleSegment(cl.text, clToks, cl.charStart, indexData, minW, surname, null, conceptHitsScratch);
+          if (cm) clauseHits.push({ ...cm, clauseText: cl.text });
+        }
 
-      let best = null;
-      let bestSc = 0;
-
-      for (const cIdx of bigramCandSet) {
-        const cand = pool[cIdx];
-        const al = alignPrepared(s.text, qt, cand, minW);
-        if (al) {
-          const sc = al.similarity + (al.matchType === "exact" ? 0.14 : 0.05);
-          if (sc > bestSc) {
-            bestSc = sc;
-            const isSelf =
-              cand.cat === "My Published Papers" ||
-              (surname.length >= 3 && cand.authors.toLowerCase().includes(surname));
-            best = {
-              matchType: isSelf ? "self" : al.matchType,
-              matchedWords: al.similarity >= 0.99 ? s.wordCount : Math.min(s.wordCount, al.matchedWords),
-              similarity: al.similarity,
-              spans: al.spans,
-              terms: al.terms,
-              db: cand.db,
-              title: cand.title,
-              authors: cand.authors,
-              url: cand.url,
-              matchedText: cand.text
-            };
-            if (al.similarity >= 0.99 && al.matchType === "exact") break;
-          }
+        const distinctClauseSources = new Set(clauseHits.map((c) => `${c.db}::${c.title}`)).size;
+        const clauseWordsSum = clauseHits.reduce((acc, c) => acc + c.matchedWords, 0);
+        if (
+          clauseHits.length > 0 &&
+          (!wholeMatch || distinctClauseSources >= 2 || clauseWordsSum > wholeMatch.matchedWords)
+        ) {
+          const primary = [...clauseHits].sort((a, b) => b.matchedWords - a.matchedWords)[0];
+          matches[s.index] = {
+            ...primary,
+            matchedWords: Math.min(s.wordCount, clauseWordsSum),
+            similarity: Math.min(0.98, clauseHits.reduce((acc, c) => acc + c.similarity, 0) / clauseHits.length),
+            spans: clauseHits.flatMap((c) => c.spans),
+            clauseMatches: clauseHits
+          };
+          clauseHits.forEach((c) => {
+            if (c.similarity >= 0.52) coherentSourceKeys.add(`${c.db}::${c.title}`);
+          });
+          continue;
         }
       }
 
-      const qInfo = buildQueryConceptInfo(qt, idfMap, baseDocs);
-
-      if ((!best || bestSc < 0.72) && qInfo.uniqueConcepts.length >= 3) {
-        touchedCands.length = 0;
-        for (let i = 0; i < qInfo.uniqueConcepts.length; i++) {
-          const list = conceptInverted.get(qInfo.uniqueConcepts[i]);
-          if (list) {
-            for (let k = 0; k < list.length; k++) {
-              const cIdx = list[k];
-              if (conceptHitsScratch[cIdx] === 0) touchedCands.push(cIdx);
-              conceptHitsScratch[cIdx]++;
-            }
-          }
+      if (wholeMatch) {
+        matches[s.index] = wholeMatch;
+        if (wholeMatch.similarity >= 0.52) {
+          coherentSourceKeys.add(`${wholeMatch.db}::${wholeMatch.title}`);
         }
-
-        for (let k = 0; k < touchedCands.length; k++) {
-          const cIdx = touchedCands[k];
-          const hits = conceptHitsScratch[cIdx];
-          conceptHitsScratch[cIdx] = 0;
-          if (hits < 2) continue;
-
-          const cand = pool[cIdx];
-          const ps = scoreParaphraseCandidate(qt, qInfo, cand, idfMap, qInfo.defaultIdf, null);
-          if (ps && ps.similarity > bestSc) {
-            bestSc = ps.similarity;
-            const isSelf =
-              cand.cat === "My Published Papers" ||
-              (surname.length >= 3 && cand.authors.toLowerCase().includes(surname));
-            best = {
-              matchType: isSelf ? "self" : "paraphrased",
-              matchedWords: Math.min(s.wordCount, ps.matchedWords),
-              similarity: ps.similarity,
-              spans: ps.spans,
-              terms: ps.terms,
-              db: cand.db,
-              title: cand.title,
-              authors: cand.authors,
-              url: cand.url,
-              matchedText: cand.text
-            };
-          }
-        }
-      }
-
-      if (best) {
-        matches[s.index] = best;
-        if (best.similarity >= 0.50) {
-          coherentSourceKeys.add(`${best.db}::${best.title}`);
-        }
-      } else if (qInfo.uniqueConcepts.length >= 3) {
-        unmatchedQueue.push({ s, qt, qInfo });
+      } else {
+        unmatchedIndices.push(sPos);
       }
     }
 
-    if (coherentSourceKeys.size > 0 && unmatchedQueue.length > 0) {
-      for (let u = 0; u < unmatchedQueue.length; u++) {
-        const { s, qt, qInfo } = unmatchedQueue[u];
-        touchedCands.length = 0;
-        for (let i = 0; i < qInfo.uniqueConcepts.length; i++) {
-          const list = conceptInverted.get(qInfo.uniqueConcepts[i]);
-          if (list) {
-            for (let k = 0; k < list.length; k++) {
-              const cIdx = list[k];
-              if (conceptHitsScratch[cIdx] === 0) touchedCands.push(cIdx);
-              conceptHitsScratch[cIdx]++;
-            }
-          }
+    if (coherentSourceKeys.size > 0 && unmatchedIndices.length > 0) {
+      for (let u = 0; u < unmatchedIndices.length; u++) {
+        const s = parsedSentences[unmatchedIndices[u]];
+        const qt = s.toks || tokenizeOffsets(s.text);
+        const m2 = evaluateSingleSegment(s.text, qt, 0, indexData, minW, surname, coherentSourceKeys, conceptHitsScratch);
+        if (m2 && coherentSourceKeys.has(`${m2.db}::${m2.title}`)) {
+          matches[s.index] = m2;
         }
-
-        let best = null;
-        let bestSc = 0;
-        for (let k = 0; k < touchedCands.length; k++) {
-          const cIdx = touchedCands[k];
-          const hits = conceptHitsScratch[cIdx];
-          conceptHitsScratch[cIdx] = 0;
-          if (hits < 2) continue;
-          const cand = pool[cIdx];
-          if (!coherentSourceKeys.has(`${cand.db}::${cand.title}`)) continue;
-
-          const ps = scoreParaphraseCandidate(qt, qInfo, cand, idfMap, qInfo.defaultIdf, coherentSourceKeys);
-          if (ps && ps.similarity > bestSc) {
-            bestSc = ps.similarity;
-            const isSelf =
-              cand.cat === "My Published Papers" ||
-              (surname.length >= 3 && cand.authors.toLowerCase().includes(surname));
-            best = {
-              matchType: isSelf ? "self" : "paraphrased",
-              matchedWords: Math.min(s.wordCount, ps.matchedWords),
-              similarity: ps.similarity,
-              spans: ps.spans,
-              terms: ps.terms,
-              db: cand.db,
-              title: cand.title,
-              authors: cand.authors,
-              url: cand.url,
-              matchedText: cand.text
-            };
-          }
-        }
-        if (best) matches[s.index] = best;
       }
     }
 
@@ -1500,7 +1786,7 @@
             bodyWords: h.parsed.bodyWords,
             excludedRefs: h.parsed.excludedRefs,
             paragraphs: h.parsed.paragraphs.slice(0, 180),
-            sentences: h.parsed.sentences.slice(0, 350).map(({ toks, ...rest }) => rest)
+            sentences: h.parsed.sentences.slice(0, 350).map(({ toks, clauses, ...rest }) => rest)
           }
         };
       });
@@ -1531,16 +1817,12 @@
     updateWordCount();
   });
 
-  const DEMO_TEXT = `Probiotics are beneficial live microorganisms that may provide secure management of several diseases, such as diarrhea.
-
-Living helpful microbes known as probiotics offer safe therapeutic control for multiple gastrointestinal ailments like diarrhea, and this study evaluated anti-diarrheal efficacy of dairy bacterial isolates through laboratory assays and animal trials.
-
-In addition, our proposed follow-up investigation at the National Institute of Biotechnology will apply targeted LC-MS metabolomics under strict anaerobic co-culture conditions to characterize how these isolates transform dietary plant glycosides.`;
+  const DEMO_TEXT = `Our translational microbiome laboratory is designing next-generation synbiotic formulations to restore intestinal epithelial integrity following acute enteric dysbiosis. Bacterial strains were isolated from dairy products and screened for probiotic characterization, with four strains, viz., Weissella confusa (ProY 5.1), Enterococcus lactis (ProY 5.3), Leuconostoc lactis (RM 2.1), and Bacillus subtilis (ProY 11.3), selected based on in vitro approaches. To engineer precision bacteriocin pathways in these gut commensals without introducing foreign antibiotic markers, we also evaluated programmable endonuclease platforms. Introducing the Cas9 enzyme bound to an artificial guide RNA (gRNA) inside a cell permits targeted cleavage of the cellular genome at a chosen locus, enabling removal of existing genes or insertion of new genes in living systems. Animal trials in Swiss albino mice with castor-oil triggered diarrhea revealed favorable outcomes relative to loperamide and bismuth subsalicylate standards, while PBS with MRS medium served as an untreated comparator. Moving forward, our upcoming doctoral work will integrate microfluidic gut-on-a-chip biosensors to quantify real-time short-chain fatty acid flux across primary human colonocytes.`;
 
   $("btn-demo-published").addEventListener("click", () => {
     fullImportedText = null;
     fullImportedWordCount = 0;
-    $("doc-title").value = "Verbatim + Paraphrased + Original Benchmark Draft";
+    $("doc-title").value = "Single-Paragraph Multi-Source Mosaic & Paraphrase Demo";
     $("doc-text").value = DEMO_TEXT;
     $("uploaded-filename").textContent = "";
     updateWordCount();
@@ -1588,7 +1870,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
         fullImportedWordCount = totalWords;
         $("doc-text").value =
           txt.slice(0, PREVIEW_CHAR_LIMIT) +
-          `\n\n[... Editor preview capped at ${PREVIEW_CHAR_LIMIT.toLocaleString()} characters for smooth browser scrolling. All ${totalWords.toLocaleString()} words from "${file.name}" are loaded in memory and will be analyzed in full when you click Run Plagiarism & Similarity Scan ...]`;
+          `\n\n[... Editor preview capped at ${PREVIEW_CHAR_LIMIT.toLocaleString()} characters for smooth browser scrolling. All ${totalWords.toLocaleString()} words from "${file.name}" are loaded in memory and will be analyzed sentence-by-sentence when you click Run Sentence & Paraphrase Scan ...]`;
       } else {
         fullImportedText = null;
         fullImportedWordCount = 0;
@@ -1621,7 +1903,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
     if (!Number.isNaN(idx)) inspectSentence(idx, span);
   });
 
-  // ==================== RUN PLAGIARISM & PARAPHRASE SCAN ====================
+  // ==================== RUN SENTENCE-LEVEL MOSAIC & PARAPHRASE SCAN ====================
   $("check-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const raw = (fullImportedText !== null ? fullImportedText : $("doc-text").value).trim();
@@ -1644,7 +1926,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
 
     btn.disabled = true;
     progWrap.classList.add("active");
-    setStep(8, "Parsing manuscript sentences & stripping bibliography...");
+    setStep(8, "Segmenting sentences, sub-clauses & sliding windows...");
     await yieldToUI();
 
     const t0 = performance.now();
@@ -1653,7 +1935,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
         raw,
         $("chk-excl-refs").checked,
         $("chk-excl-quotes").checked,
-        (subPct) => setStep(8 + Math.round(subPct * 0.14), `Tokenizing manuscript (${subPct}%)...`)
+        (subPct) => setStep(8 + Math.round(subPct * 0.14), `Segmenting manuscript (${subPct}%)...`)
       );
       if (signal.aborted) throw new Error("Scan cancelled.");
 
@@ -1705,7 +1987,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
       }
 
       if (signal.aborted) throw new Error("Scan cancelled.");
-      setStep(85, `Indexing ${rawCandidatePool.length.toLocaleString()} source sentences & synonym concepts...`);
+      setStep(84, `Building TF-IDF concept & subword vectors for ${rawCandidatePool.length.toLocaleString()} source sentences...`);
       await yieldToUI();
 
       const { matches, totalIndexedCandidates } = await alignDocumentSentences(
@@ -1717,15 +1999,40 @@ In addition, our proposed follow-up investigation at the National Institute of B
         setStep
       );
 
-      parsed.sentences.forEach((s) => { delete s.toks; });
+      parsed.sentences.forEach((s) => {
+        delete s.toks;
+        delete s.clauses;
+      });
 
       const srcAgg = new Map();
-      Object.values(matches).forEach((m) => {
-        const sk = `${m.db}::${m.title}`;
+      const addSourceWords = (db, title, authors, url, words) => {
+        const sk = `${db}::${title}`;
         if (!srcAgg.has(sk)) {
-          srcAgg.set(sk, { key: sk, db: m.db, title: m.title, authors: m.authors, url: m.url, words: 0 });
+          srcAgg.set(sk, { key: sk, db, title, authors, url, words: 0, sentenceHits: 0 });
         }
-        srcAgg.get(sk).words += m.matchedWords;
+        const entry = srcAgg.get(sk);
+        entry.words += words;
+        entry.sentenceHits += 1;
+      };
+
+      let exW = 0;
+      let paW = 0;
+      let seW = 0;
+
+      Object.values(matches).forEach((m) => {
+        if (m.clauseMatches && m.clauseMatches.length > 0) {
+          m.clauseMatches.forEach((cm) => {
+            addSourceWords(cm.db, cm.title, cm.authors, cm.url, cm.matchedWords);
+            if (cm.matchType === "exact") exW += cm.matchedWords;
+            else if (cm.matchType === "self") seW += cm.matchedWords;
+            else paW += cm.matchedWords;
+          });
+        } else {
+          addSourceWords(m.db, m.title, m.authors, m.url, m.matchedWords);
+          if (m.matchType === "exact") exW += m.matchedWords;
+          else if (m.matchType === "self") seW += m.matchedWords;
+          else paW += m.matchedWords;
+        }
       });
 
       const denom = Math.max(parsed.bodyWords, 1);
@@ -1740,15 +2047,11 @@ In addition, our proposed follow-up investigation at the National Institute of B
       const keyToNum = new Map(sources.map((s) => [s.key, s.num]));
       Object.values(matches).forEach((m) => {
         m.num = keyToNum.get(`${m.db}::${m.title}`) || 1;
-      });
-
-      let exW = 0;
-      let paW = 0;
-      let seW = 0;
-      Object.values(matches).forEach((m) => {
-        if (m.matchType === "exact") exW += m.matchedWords;
-        else if (m.matchType === "self") seW += m.matchedWords;
-        else paW += m.matchedWords;
+        if (m.clauseMatches) {
+          m.clauseMatches.forEach((cm) => {
+            cm.num = keyToNum.get(`${cm.db}::${cm.title}`) || m.num;
+          });
+        }
       });
 
       const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
@@ -1759,6 +2062,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
         parsed,
         matches,
         sources,
+        flaggedCount: Object.keys(matches).length,
         onlineWorksCount,
         dbSummary,
         totalCandidates: totalIndexedCandidates,
@@ -1773,7 +2077,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
       currentReport = report;
       history.unshift(report);
       persistHistory();
-      setStep(99, "Rendering annotated manuscript...");
+      setStep(99, "Rendering sentence-level highlighted report...");
       await yieldToUI();
       await renderReport(report);
       setStep(100, "Complete");
@@ -1788,12 +2092,25 @@ In addition, our proposed follow-up investigation at the National Institute of B
     }
   });
 
-  // ==================== FAST BATCHED REPORT RENDERER ====================
+  // ==================== SENTENCE-LEVEL MULTI-TIER REPORT RENDERER ====================
+  function tierClasses(matchType) {
+    if (matchType === "exact") {
+      return { hl: "hl-exact", badge: "badge-exact", card: "fc-exact", label: "Exact", fullLabel: "Exact / Verbatim Match" };
+    }
+    if (matchType === "self") {
+      return { hl: "hl-self", badge: "badge-self", card: "fc-self", label: "Self", fullLabel: "Self-Overlap" };
+    }
+    return { hl: "hl-para", badge: "badge-para", card: "fc-para", label: "Paraphrased", fullLabel: "Paraphrased / Semantic Match" };
+  }
+
   async function renderReport(r) {
     $("results-section").classList.add("visible");
     activeSelectedSpan = null;
     sentenceByIdx = new Map();
     r.parsed.sentences.forEach((s) => sentenceByIdx.set(s.index, s));
+
+    const flaggedCount = Object.keys(r.matches || {}).length;
+    const totalSents = r.parsed.sentences.length;
 
     const dbText = Object.entries(r.dbSummary || {})
       .map(([k, v]) => `${k}: ${v}`)
@@ -1801,9 +2118,10 @@ In addition, our proposed follow-up investigation at the National Institute of B
 
     $("coverage-banner").innerHTML = `
       <span>
-        <strong>Search Coverage Verified:</strong> Analyzed <strong>${r.parsed.bodyWords.toLocaleString()}</strong> words against
+        <strong>Sentence-Level Coverage:</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
+        (<strong>${r.parsed.bodyWords.toLocaleString()}</strong> words) independently against
         <strong>${r.totalCandidates.toLocaleString()}</strong> source sentences
-        (${r.onlineWorksCount} online records${dbText ? " — " + esc(dbText) : ""}, ${corpus.length} local corpus docs)
+        (${r.onlineWorksCount} online works${dbText ? " — " + esc(dbText) : ""}, ${corpus.length} local corpus docs)
       </span>
       <span class="mono-pill">${r.elapsed}s</span>
     `;
@@ -1821,14 +2139,15 @@ In addition, our proposed follow-up investigation at the National Institute of B
       pill.textContent = "Low / Original";
     }
 
-    $("kpi-ext-sub").textContent = `External: ${r.extPct}% · Self-Overlap: ${r.selfPct}%`;
+    const selfSuffix = r.selfPct > 0 ? ` · Self: ${r.selfPct}%` : "";
+    $("kpi-ext-sub").textContent = `${flaggedCount} of ${totalSents} sentences flagged · External: ${r.extPct}%${selfSuffix}`;
     $("kpi-exact").textContent = `${r.exactPct}%`;
     $("kpi-para").textContent = `${r.paraPct}%`;
     $("kpi-src-count").textContent = String(r.sources.length);
 
     $("report-doc-title").textContent = r.title;
     const refNote = r.parsed.excludedRefs ? ` · ${r.parsed.excludedRefs} bibliography items excluded` : "";
-    $("report-doc-meta").textContent = `${r.parsed.bodyWords.toLocaleString()} body words analyzed${refNote} · Badges: [1] Exact, [1·M] Patchwritten, [1·P] Paraphrased`;
+    $("report-doc-meta").textContent = `${r.parsed.bodyWords.toLocaleString()} body words (${totalSents} sentences)${refNote} · Click any highlighted sentence to inspect matched source & similarity score`;
 
     const body = $("annotated-body");
     body.innerHTML = "";
@@ -1857,21 +2176,42 @@ In addition, our proposed follow-up investigation at the National Institute of B
         const m = r.matches[s.index];
         if (!m) {
           htmlParts.push(`<span class="sent-unit" data-sidx="${s.index}">${esc(s.text)}</span>`);
-        } else {
-          const cIdx = ((m.num - 1) % 6) + 1;
-          const modeTag =
-            m.matchType === "paraphrased"
-              ? "P"
-              : m.matchType === "patchwritten"
-              ? "M"
-              : "";
+        } else if (m.clauseMatches && m.clauseMatches.length > 0) {
+          const sortedClauses = [...m.clauseMatches]
+            .map((cm) => ({
+              cm,
+              start: cm.spans?.[0]?.char_start ?? 0,
+              end: cm.spans?.[cm.spans.length - 1]?.char_end ?? s.text.length
+            }))
+            .sort((a, b) => a.start - b.start);
+
           let h = "";
           let cur = 0;
-          for (let k = 0; k < m.spans.length; k++) {
-            const sl = m.spans[k];
+          for (const item of sortedClauses) {
+            if (item.start < cur) continue;
+            if (item.start > cur) h += esc(s.text.slice(cur, item.start));
+            const tc = tierClasses(item.cm.matchType);
+            const simPct = Math.round(item.cm.similarity * 100);
+            const b = `<span class="src-badge ${tc.badge}">[${item.cm.num}·${tc.label} ${simPct}%]</span>`;
+            h += `<span class="src-hl ${tc.hl}">${b}${esc(s.text.slice(item.start, item.end))}</span>`;
+            cur = item.end;
+          }
+          if (cur < s.text.length) h += esc(s.text.slice(cur));
+          htmlParts.push(`<span class="sent-unit" data-sidx="${s.index}">${h}</span>`);
+        } else {
+          const tc = tierClasses(m.matchType);
+          const simPct = Math.round(m.similarity * 100);
+          let h = "";
+          let cur = 0;
+          const orderedSpans = [...(m.spans || [{ char_start: 0, char_end: s.text.length }])].sort(
+            (a, b) => a.char_start - b.char_start
+          );
+          for (let k = 0; k < orderedSpans.length; k++) {
+            const sl = orderedSpans[k];
+            if (sl.char_start < cur) continue;
             if (sl.char_start > cur) h += esc(s.text.slice(cur, sl.char_start));
-            const b = k === 0 ? `<span class="src-badge src-b${cIdx}">[${m.num}${modeTag ? "·" + modeTag : ""}]</span>` : "";
-            h += `<span class="src-hl src-c${cIdx}">${b}${esc(s.text.slice(sl.char_start, sl.char_end))}</span>`;
+            const b = k === 0 ? `<span class="src-badge ${tc.badge}">[${m.num}·${tc.label} ${simPct}%]</span>` : "";
+            h += `<span class="src-hl ${tc.hl}">${b}${esc(s.text.slice(sl.char_start, sl.char_end))}</span>`;
             cur = sl.char_end;
           }
           if (cur < s.text.length) h += esc(s.text.slice(cur));
@@ -1883,9 +2223,59 @@ In addition, our proposed follow-up investigation at the National Institute of B
     }
     body.appendChild(frag);
 
+    const flaggedWrap = $("flagged-sentences-wrap");
+    const flaggedList = $("flagged-sentences-list");
+    if (flaggedWrap && flaggedList) {
+      const flaggedEntries = r.parsed.sentences
+        .filter((s) => r.matches[s.index])
+        .slice(0, 80);
+
+      if (!flaggedEntries.length) {
+        flaggedList.innerHTML = `<div style="font-size: 0.84rem; color: var(--status-clean-ink); font-weight: 600;">No copied, mosaic, or paraphrased sentences detected across ${totalSents} evaluated sentences.</div>`;
+      } else {
+        flaggedList.innerHTML = flaggedEntries
+          .map((s) => {
+            const m = r.matches[s.index];
+            const tc = tierClasses(m.matchType);
+            const simPct = Math.round(m.similarity * 100);
+            const srcLink = m.url
+              ? `<a href="${esc(m.url)}" target="_blank" rel="noopener" class="ext-link" onclick="event.stopPropagation()">${esc(m.title)} &nearr;</a>`
+              : `<strong>${esc(m.title)}</strong>`;
+            return `
+              <div class="flagged-card ${tc.card}" data-jump-sidx="${s.index}">
+                <div class="flagged-card-head">
+                  <span>
+                    <span class="src-badge ${tc.badge}">[${m.num} · ${tc.fullLabel}]</span>
+                    <span style="color: var(--ink-muted); font-weight: 600;">Sentence #${s.index + 1}</span>
+                  </span>
+                  <span class="mono-pill">${simPct}% similarity (${m.matchedWords}/${s.wordCount} words)</span>
+                </div>
+                <div class="flagged-card-quote">${markTerms(s.text, m.terms)}</div>
+                <div class="flagged-card-src">
+                  <strong>Matched Source (${esc(m.db)}):</strong> ${srcLink}
+                  <div style="margin-top: 0.22rem; font-family: var(--font-serif); color: var(--ink-primary);">
+                    &ldquo;${markTerms(m.matchedText.slice(0, 320), m.terms)}${m.matchedText.length > 320 ? "&hellip;" : ""}&rdquo;
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+
+        flaggedList.querySelectorAll("[data-jump-sidx]").forEach((card) => {
+          card.addEventListener("click", () => {
+            const idx = Number(card.dataset.jumpSidx);
+            const targetSpan = body.querySelector(`[data-sidx="${idx}"]`);
+            inspectSentence(idx, targetSpan);
+            targetSpan?.scrollIntoView({ behavior: "smooth", block: "center" });
+          });
+        });
+      }
+    }
+
     const srcPane = $("matched-sources-pane");
     if (!r.sources.length) {
-      srcPane.innerHTML = "No verbatim, patchwritten, or paraphrased matches detected.";
+      srcPane.innerHTML = "No verbatim, mosaic, or paraphrased matches detected.";
     } else {
       srcPane.innerHTML = r.sources
         .map((src) => {
@@ -1898,7 +2288,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
               <div>
                 <div><span class="src-badge src-b${cIdx}">[${src.num}]</span> ${titleHtml}</div>
                 <div style="font-size: 0.74rem; color: var(--ink-muted); margin-top: 0.18rem;">
-                  ${esc(src.db)}${src.authors ? " · " + esc(src.authors) : ""} · ${src.words.toLocaleString()} matched words
+                  ${esc(src.db)}${src.authors ? " · " + esc(src.authors) : ""} · ${src.sentenceHits || 1} sentence(s) · ${src.words.toLocaleString()} words
                 </div>
               </div>
               <span class="mono-pill">${src.pct}%</span>
@@ -1910,7 +2300,11 @@ In addition, our proposed follow-up investigation at the National Institute of B
       srcPane.querySelectorAll("[data-srcnum]").forEach((row) => {
         row.addEventListener("click", () => {
           const num = Number(row.dataset.srcnum);
-          const firstSent = r.parsed.sentences.find((s) => r.matches[s.index]?.num === num);
+          const firstSent = r.parsed.sentences.find(
+            (s) =>
+              r.matches[s.index]?.num === num ||
+              r.matches[s.index]?.clauseMatches?.some((cm) => cm.num === num)
+          );
           if (firstSent) {
             const targetSpan = body.querySelector(`[data-sidx="${firstSent.index}"]`);
             inspectSentence(firstSent.index, targetSpan);
@@ -1952,42 +2346,49 @@ In addition, our proposed follow-up investigation at the National Institute of B
 
     if (!m) {
       $("inspector-pane").innerHTML = `
+        <div style="font-size: 0.73rem; font-weight: 700; text-transform: uppercase; color: var(--ink-muted); margin-bottom: 0.3rem;">
+          Sentence #${s.index + 1} (${s.wordCount} words)
+        </div>
         <div class="diff-box">${esc(s.text)}</div>
         <div style="margin-top: 0.6rem; color: var(--status-clean-ink); font-weight: 600;">
-          No matching source text detected for this sentence.
+          Original / Unmatched — No verbatim or semantic match detected.
         </div>
       `;
       return;
     }
 
-    const cIdx = ((m.num - 1) % 6) + 1;
-    const typeLabel =
-      m.matchType === "exact"
-        ? "Exact / Verbatim Match"
-        : m.matchType === "patchwritten"
-        ? "Patchwritten (Synonym-Substituted Span)"
-        : m.matchType === "self"
-        ? "Self-Overlap"
-        : "Paraphrased Match (Concept & Clause Rewrite)";
+    const items = m.clauseMatches && m.clauseMatches.length > 0 ? m.clauseMatches : [m];
+    const blocks = items.map((item) => {
+      const tc = tierClasses(item.matchType);
+      const simPct = Math.round(item.similarity * 100);
+      const semPct = item.semanticScore !== undefined ? Math.round(item.semanticScore * 100) : simPct;
+      const lexPct = item.lexicalScore !== undefined ? Math.round(item.lexicalScore * 100) : simPct;
+      const linkHtml = item.url
+        ? `<a href="${esc(item.url)}" target="_blank" rel="noopener" class="ext-link">${esc(item.title)} &nearr;</a>`
+        : `<strong style="color: var(--ink-primary);">${esc(item.title)}</strong>`;
 
-    const linkHtml = m.url
-      ? `<a href="${esc(m.url)}" target="_blank" rel="noopener" class="ext-link">${esc(m.title)} &nearr;</a>`
-      : `<strong style="color: var(--ink-primary);">${esc(m.title)}</strong>`;
+      return `
+        <div style="padding-bottom: 0.65rem; margin-bottom: 0.65rem; border-bottom: 1px solid var(--line-subtle);">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.4rem; flex-wrap: wrap;">
+            <span><span class="src-badge ${tc.badge}">[${item.num} · ${tc.fullLabel}]</span></span>
+            <span class="mono-pill">${simPct}% (${item.matchedWords}w)</span>
+          </div>
+          <div style="font-size: 0.73rem; color: var(--ink-secondary); margin-top: 0.3rem; font-family: var(--font-mono);">
+            Semantic Cosine: ${semPct}% &middot; Lexical Overlap: ${lexPct}%
+          </div>
+          <div style="margin-top: 0.45rem;">${linkHtml}</div>
+          <div style="font-size: 0.74rem; color: var(--ink-muted); margin-top: 0.1rem;">
+            ${esc(item.db)}${item.authors ? " · " + esc(item.authors) : ""}
+          </div>
+          <div style="margin-top: 0.55rem; font-size: 0.71rem; font-weight: 700; text-transform: uppercase;">Submitted Text</div>
+          <div class="diff-box" style="color: var(--ink-primary);">${markTerms(item.clauseText || s.text, item.terms)}</div>
+          <div style="margin-top: 0.5rem; font-size: 0.71rem; font-weight: 700; text-transform: uppercase;">Matched Source Passage</div>
+          <div class="diff-box" style="color: var(--ink-primary);">${markTerms(item.matchedText, item.terms)}</div>
+        </div>
+      `;
+    });
 
-    $("inspector-pane").innerHTML = `
-      <div style="display: flex; justify-content: space-between; align-items: center;">
-        <span><span class="src-badge src-b${cIdx}">[${m.num}]</span> <strong style="color: var(--ink-primary);">${typeLabel}</strong></span>
-        <span class="mono-pill">${Math.round(m.similarity * 100)}% (${m.matchedWords} words)</span>
-      </div>
-      <div style="margin-top: 0.5rem;">${linkHtml}</div>
-      <div style="font-size: 0.75rem; color: var(--ink-muted); margin-top: 0.12rem;">
-        ${esc(m.db)}${m.authors ? " · " + esc(m.authors) : ""}
-      </div>
-      <div style="margin-top: 0.65rem; font-size: 0.72rem; font-weight: 700; text-transform: uppercase;">Submitted Sentence</div>
-      <div class="diff-box" style="color: var(--ink-primary);">${markTerms(s.text, m.terms)}</div>
-      <div style="margin-top: 0.55rem; font-size: 0.72rem; font-weight: 700; text-transform: uppercase;">Matched Source Passage</div>
-      <div class="diff-box" style="color: var(--ink-primary);">${markTerms(m.matchedText, m.terms)}</div>
-    `;
+    $("inspector-pane").innerHTML = blocks.join("");
   }
 
   $("btn-print-pdf").addEventListener("click", () => window.print());
@@ -2000,31 +2401,38 @@ In addition, our proposed follow-up investigation at the National Institute of B
         (s) =>
           `<tr><td><strong>[${s.num}]</strong></td><td>${
             s.url ? `<a href="${esc(s.url)}">${esc(s.title)}</a>` : esc(s.title)
-          }</td><td>${esc(s.db)}</td><td>${s.words.toLocaleString()}</td><td><strong>${s.pct}%</strong></td></tr>`
+          }</td><td>${esc(s.db)}</td><td>${s.sentenceHits || 1}</td><td>${s.words.toLocaleString()}</td><td><strong>${s.pct}%</strong></td></tr>`
       )
-      .join("") || "<tr><td colspan='5'>No matched sources.</td></tr>";
+      .join("") || "<tr><td colspan='6'>No matched sources.</td></tr>";
 
     const bodyHtml = $("annotated-body").innerHTML;
+    const flaggedHtml = $("flagged-sentences-list")?.innerHTML || "";
     const standalone = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>VeriScient Similarity Report — ${esc(r.title)}</title>
-    <style>body{font-family:Georgia,serif;max-width:920px;margin:32px auto;padding:0 24px;line-height:1.75;color:#16222f;background:#faf9f5}
-    h1,h2,table,.kpis{font-family:system-ui,-apple-system,sans-serif}.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0 24px}
+    <style>body{font-family:Georgia,serif;max-width:940px;margin:32px auto;padding:0 24px;line-height:1.75;color:#16222f;background:#faf9f5}
+    h1,h2,h3,table,.kpis{font-family:system-ui,-apple-system,sans-serif}.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0 24px}
     .kpi{background:#fff;border:1px solid #dde3ea;border-radius:8px;padding:12px 14px}.kpi b{font-size:22px;display:block}
     table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #dde3ea;font-size:13.5px;margin-bottom:24px}
     th,td{padding:9px 11px;border-bottom:1px solid #eef2f6;text-align:left}th{background:#f1f5f9;font-size:11.5px;text-transform:uppercase}
-    .sheet{background:#fff;border:1px solid #dde3ea;border-radius:8px;padding:24px 28px}
-    .src-badge{font-family:monospace;font-size:11px;font-weight:700;padding:1px 4px;border-radius:3px;color:#fff;background:#b91c1c;margin-right:3px}
-    .src-hl{background:#fee2e2;border-bottom:2px solid #b91c1c;padding:1px 2px;border-radius:3px}</style></head>
-    <body><h1>VeriScient Originality &amp; Similarity Report</h1>
-    <p style="font-family:sans-serif;color:#596777;font-size:13.5px"><strong>Document:</strong> ${esc(r.title)} &bull; <strong>Body Words:</strong> ${r.parsed.bodyWords.toLocaleString()} &bull; <strong>Generated:</strong> ${new Date().toLocaleString()}</p>
+    .sheet{background:#fff;border:1px solid #dde3ea;border-radius:8px;padding:24px 28px;margin-bottom:24px}
+    .src-badge{font-family:monospace;font-size:11px;font-weight:700;padding:1px 5px;border-radius:3px;color:#fff;margin-right:4px}
+    .badge-exact{background:#b91c1c}.badge-para{background:#b45309}.badge-self{background:#0369a1}
+    .hl-exact{background:#fee2e2;border-bottom:2px solid #b91c1c;padding:1px 3px;border-radius:3px}
+    .hl-para{background:#fef3c7;border-bottom:2px dashed #b45309;padding:1px 3px;border-radius:3px}
+    .hl-self{background:#e0f2fe;border-bottom:2px dotted #0369a1;padding:1px 3px;border-radius:3px}
+    .flagged-card{background:#fff;border:1px solid #dde3ea;border-left:4px solid #b45309;border-radius:6px;padding:12px 14px;margin-bottom:10px}
+    .flagged-card.fc-exact{border-left-color:#b91c1c}.term-hit{background:#fde68a;font-weight:600;padding:0 2px}</style></head>
+    <body><h1>VeriScient Sentence-Level Plagiarism &amp; Semantic Report</h1>
+    <p style="font-family:sans-serif;color:#596777;font-size:13.5px"><strong>Document:</strong> ${esc(r.title)} &bull; <strong>Body Words:</strong> ${r.parsed.bodyWords.toLocaleString()} (${r.parsed.sentences.length} sentences) &bull; <strong>Generated:</strong> ${new Date().toLocaleString()}</p>
     <div class="kpis">
-      <div class="kpi"><small>Similarity Index</small><b>${r.overallPct}%</b></div>
-      <div class="kpi"><small>Exact / Verbatim</small><b>${r.exactPct}%</b></div>
-      <div class="kpi"><small>Patchwritten / Paraphrased</small><b>${r.paraPct}%</b></div>
-      <div class="kpi"><small>Self-Overlap</small><b>${r.selfPct}%</b></div>
+      <div class="kpi"><small>Overall Similarity</small><b>${r.overallPct}%</b></div>
+      <div class="kpi"><small>Exact / Verbatim (Crimson)</small><b style="color:#b91c1c">${r.exactPct}%</b></div>
+      <div class="kpi"><small>Paraphrased / Semantic (Amber)</small><b style="color:#b45309">${r.paraPct}%</b></div>
+      <div class="kpi"><small>Matched Sources</small><b>${r.sources.length}</b></div>
     </div>
-    <h2>Primary Matched Sources</h2>
-    <table><thead><tr><th>#</th><th>Source</th><th>Database</th><th>Words</th><th>Share</th></tr></thead><tbody>${srcRows}</tbody></table>
-    <h2>Annotated Manuscript</h2><div class="sheet">${bodyHtml}</div></body></html>`;
+    <h2>Matched Sources</h2>
+    <table><thead><tr><th>#</th><th>Source</th><th>Database</th><th>Sentences</th><th>Words</th><th>Share</th></tr></thead><tbody>${srcRows}</tbody></table>
+    <h2>Annotated Manuscript</h2><div class="sheet">${bodyHtml}</div>
+    <h2>Flagged Sentences Breakdown</h2><div>${flaggedHtml}</div></body></html>`;
 
     const blob = new Blob([standalone], { type: "text/html;charset=utf-8" });
     const a = document.createElement("a");
@@ -2135,7 +2543,12 @@ In addition, our proposed follow-up investigation at the National Institute of B
             if (m) {
               mw += m.matchedWords;
               if (exs.length < 5) {
-                exs.push({ a: sa.text, b: m.matchedText, sim: Math.round(m.similarity * 100), type: m.matchType });
+                exs.push({
+                  a: sa.text,
+                  b: m.matchedText,
+                  sim: Math.round(m.similarity * 100),
+                  type: m.matchType === "exact" ? "Exact / Verbatim" : "Paraphrased / Semantic"
+                });
               }
             }
           });
@@ -2158,7 +2571,7 @@ In addition, our proposed follow-up investigation at the National Institute of B
                   </div>`
                       )
                       .join("")
-                  : `<div style="font-size:0.82rem;color:var(--status-clean-ink)">No shared or paraphrased passages detected.</div>`
+                  : `<div style="font-size:0.82rem;color:var(--status-clean-ink)">No shared or paraphrased sentences detected.</div>`
               }
             </div>
           `);
