@@ -28,7 +28,20 @@
   --status-high-bg: hsl(4, 86%, 94%);
   --status-high-ink: hsl(4, 72%, 40%);
 
-  /* 6-Color Turnitin-Style Numbered Source Palette */
+  /* Match-Tier Semantic Highlight Palette (Exact vs. Paraphrased vs. Self) */
+  --tier-exact-bg: hsla(4, 86%, 56%, 0.19);
+  --tier-exact-border: hsl(4, 74%, 44%);
+  --tier-exact-badge: hsl(4, 72%, 41%);
+
+  --tier-para-bg: hsla(36, 94%, 50%, 0.22);
+  --tier-para-border: hsl(31, 86%, 39%);
+  --tier-para-badge: hsl(28, 84%, 36%);
+
+  --tier-self-bg: hsla(199, 84%, 48%, 0.17);
+  --tier-self-border: hsl(199, 78%, 34%);
+  --tier-self-badge: hsl(199, 78%, 32%);
+
+  /* 6-Color Numbered Source Palette (for source list badges) */
   --src-1-bg: hsla(4, 82%, 56%, 0.16);
   --src-1-ink: hsl(4, 72%, 42%);
   --src-2-bg: hsla(26, 88%, 52%, 0.18);
@@ -76,6 +89,18 @@
   --status-warn-ink: hsl(32, 88%, 68%);
   --status-high-bg: hsla(4, 78%, 56%, 0.20);
   --status-high-ink: hsl(4, 84%, 72%);
+
+  --tier-exact-bg: hsla(4, 82%, 58%, 0.25);
+  --tier-exact-border: hsl(4, 86%, 68%);
+  --tier-exact-badge: hsl(4, 72%, 46%);
+
+  --tier-para-bg: hsla(38, 92%, 54%, 0.23);
+  --tier-para-border: hsl(38, 92%, 66%);
+  --tier-para-badge: hsl(31, 84%, 40%);
+
+  --tier-self-bg: hsla(199, 85%, 55%, 0.24);
+  --tier-self-border: hsl(199, 88%, 68%);
+  --tier-self-badge: hsl(199, 76%, 38%);
 
   --src-1-bg: hsla(4, 82%, 58%, 0.24);
   --src-1-ink: hsl(4, 85%, 68%);
@@ -615,18 +640,179 @@ body {
 }
 
 .src-hl {
-  padding: 0.06rem 0.18rem;
+  padding: 0.06rem 0.2rem;
   border-radius: 3px;
+  transition: filter 120ms ease;
+}
+
+.src-hl:hover {
+  filter: brightness(0.95);
 }
 
 .src-badge {
   font-family: var(--font-mono);
-  font-size: 0.7rem;
+  font-size: 0.68rem;
   font-weight: 700;
-  padding: 0.04rem 0.3rem;
+  padding: 0.05rem 0.34rem;
   border-radius: 3px;
-  margin-right: 0.2rem;
+  margin-right: 0.22rem;
   vertical-align: 1px;
+  letter-spacing: -0.01em;
+}
+
+/* Distinct Match-Tier Highlights: Exact (Crimson Solid) vs. Paraphrased (Amber Dashed) vs. Self (Teal) */
+.hl-exact {
+  background: var(--tier-exact-bg);
+  border-bottom: 2px solid var(--tier-exact-border);
+}
+
+.badge-exact {
+  background: var(--tier-exact-badge);
+  color: #ffffff;
+}
+
+.hl-para {
+  background: var(--tier-para-bg);
+  border-bottom: 2px dashed var(--tier-para-border);
+}
+
+.badge-para {
+  background: var(--tier-para-badge);
+  color: #ffffff;
+}
+
+.hl-self {
+  background: var(--tier-self-bg);
+  border-bottom: 2px dotted var(--tier-self-border);
+}
+
+.badge-self {
+  background: var(--tier-self-badge);
+  color: #ffffff;
+}
+
+.kpi-card-exact {
+  border-top: 3px solid var(--tier-exact-border);
+}
+
+.kpi-num-exact {
+  color: var(--tier-exact-border);
+}
+
+.kpi-card-para {
+  border-top: 3px solid var(--tier-para-border);
+}
+
+.kpi-num-para {
+  color: var(--tier-para-border);
+}
+
+/* Legend Swatches */
+.tier-legend {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+
+.legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.34rem;
+  font-family: var(--font-sans);
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  background: var(--bg-subtle);
+  padding: 0.2rem 0.52rem;
+  border-radius: var(--radius-sm);
+}
+
+.legend-swatch {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+}
+
+.swatch-exact {
+  background: var(--tier-exact-bg);
+  border: 2px solid var(--tier-exact-border);
+}
+
+.swatch-para {
+  background: var(--tier-para-bg);
+  border: 2px dashed var(--tier-para-border);
+}
+
+.swatch-self {
+  background: var(--tier-self-bg);
+  border: 2px solid var(--tier-self-border);
+}
+
+/* Flagged Sentences Breakdown List */
+.flagged-list-section {
+  margin-top: 1.8rem;
+  padding-top: 1.35rem;
+  border-top: 1px solid var(--line-subtle);
+}
+
+.flagged-sentences-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.flagged-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--line-subtle);
+  border-left: 4px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  padding: 0.75rem 0.95rem;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.flagged-card:hover {
+  background: var(--bg-subtle);
+}
+
+.flagged-card.fc-exact {
+  border-left-color: var(--tier-exact-border);
+}
+
+.flagged-card.fc-para {
+  border-left-color: var(--tier-para-border);
+}
+
+.flagged-card.fc-self {
+  border-left-color: var(--tier-self-border);
+}
+
+.flagged-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.4rem;
+  font-family: var(--font-sans);
+  font-size: 0.76rem;
+}
+
+.flagged-card-quote {
+  font-family: var(--font-serif);
+  font-size: 0.93rem;
+  line-height: 1.54;
+  color: var(--ink-primary);
+}
+
+.flagged-card-src {
+  margin-top: 0.38rem;
+  padding-top: 0.35rem;
+  border-top: 1px dashed var(--line-subtle);
+  font-size: 0.78rem;
+  color: var(--ink-secondary);
 }
 
 .src-c1 { background: var(--src-1-bg); border-bottom: 2px solid var(--src-1-ink); }
