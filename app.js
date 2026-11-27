@@ -1,5 +1,5 @@
 /* ==========================================================================
-   VeriScient — Sentence-Level, Mosaic & Semantic Paraphrase Engine (v4.0)
+   VeriScient — Sentence-Level, Mosaic & Semantic Paraphrase Engine (v4.2)
    - Granular Sentence, Sub-Clause & Sliding-Window Segmentation
    - Independent Per-Sentence Multi-Source Retrieval (Mosaic Plagiarism)
    - Hybrid Lexical + TF-IDF Concept/Subword Cosine Semantic Similarity
@@ -51,7 +51,11 @@
     "permitted","permitting","facilitate","facilitates","facilitated","represent","represents","based",
     "rely","relies","relied","streamlined","simplified","adaptation","version","desired","chosen",
     "introduce","introduced","introducing","deliver","delivered","delivering","artificial","synthetic",
-    "targeted","bound","complexed","existing","added","adding","removed","removing","removal","insertion"
+    "targeted","bound","complexed","existing","added","adding","removed","removing","removal","insertion",
+    "classification","functional","evaluating","characterization","properties","property","traits","trait",
+    "publicly","available","focusing","focus","focused","improve","improved","improving","identify",
+    "identifying","opportunistic","humans","human","animals","animal","bacterium","strains","strain",
+    "isolates","isolate","products","product","diseases","disease","activity"
   ]);
 
   const BOILERPLATE_PATTERNS = [
@@ -1187,9 +1191,6 @@
       }
     }
 
-    const naturalWikiTerms = [...hardAnchors.slice(0, 2), ...domainTerms.slice(0, 2)].slice(0, 3);
-
-    domainTerms.sort((a, b) => b.length - a.length);
     const orderedAnchors = [...hardAnchors.slice(0, 2), ...domainTerms].slice(0, 4);
     if (orderedAnchors.length < 2 && words.length < 8) return null;
 
@@ -1198,17 +1199,19 @@
         ? orderedAnchors.join(" ")
         : words.filter((w) => !STOP.has(w.toLowerCase())).slice(0, 4).join(" ");
 
+    const naturalWikiTerms = orderedAnchors.slice(0, 3);
+
     const specificity =
       hardAnchors.length * 2.4 +
-      domainTerms.filter((w) => w.length >= 7).length * 1.3 +
+      domainTerms.filter((w) => w.length >= 6).length * 1.3 +
       Math.min(words.length, 22) * 0.1;
 
     return {
       specificity,
       phrase: bestWin,
       anchorQuery,
-      wikiQuery: naturalWikiTerms.length >= 2 ? naturalWikiTerms.join(" ") : orderedAnchors.slice(0, 3).join(" ") || anchorQuery,
-      naturalQuery: clean.split(/\s+/).slice(0, 16).join(" ")
+      wikiQuery: naturalWikiTerms.length >= 2 ? naturalWikiTerms.join(" ") : anchorQuery,
+      naturalQuery: clean.replace(/[^\w\s-]/g, " ").replace(/\s+/g, " ").trim().split(" ").slice(0, 15).join(" ")
     };
   }
 
@@ -1224,7 +1227,7 @@
       for (let u = 0; u < units.length; u++) {
         const p = buildSentenceProbe(units[u]);
         if (!p) continue;
-        const dedupKey = p.anchorQuery.toLowerCase();
+        const dedupKey = `${p.anchorQuery.toLowerCase()}::${p.phrase.toLowerCase().slice(0, 20)}`;
         if (seenAnchorKeys.has(dedupKey)) continue;
         seenAnchorKeys.add(dedupKey);
         probes.push({ ...p, sentenceIndex: s.index, paragraphIndex: s.paragraphIndex });
@@ -1232,8 +1235,8 @@
     }
 
     let selected = probes;
-    const maxEpmc = 18;
-    if (probes.length > maxEpmc) {
+    const maxProbes = 14;
+    if (probes.length > maxProbes) {
       const byPara = new Map();
       probes.forEach((p) => {
         if (!byPara.has(p.paragraphIndex)) byPara.set(p.paragraphIndex, []);
@@ -1244,8 +1247,8 @@
       const picked = [];
       const pickedSet = new Set();
       const paraKeys = Array.from(byPara.keys());
-      const step = Math.max(1, Math.ceil(paraKeys.length / maxEpmc));
-      for (let k = 0; k < paraKeys.length && picked.length < maxEpmc; k += step) {
+      const step = Math.max(1, Math.ceil(paraKeys.length / maxProbes));
+      for (let k = 0; k < paraKeys.length && picked.length < maxProbes; k += step) {
         const topP = byPara.get(paraKeys[k])[0];
         if (topP) {
           picked.push(topP);
@@ -1254,7 +1257,7 @@
       }
       const rest = [...probes].sort((a, b) => b.specificity - a.specificity);
       for (const p of rest) {
-        if (picked.length >= maxEpmc) break;
+        if (picked.length >= maxProbes) break;
         if (!pickedSet.has(p)) picked.push(p);
       }
       selected = picked;
@@ -1262,11 +1265,11 @@
 
     const ranked = [...selected].sort((a, b) => b.specificity - a.specificity);
     return {
-      epmcProbes: selected.slice(0, 18),
-      crossrefProbes: selected.slice(0, 14),
-      wikiProbes: ranked.slice(0, 6),
-      pubmedProbes: ranked.slice(0, 6),
-      pmcPhraseProbes: ranked.slice(0, 4)
+      epmcProbes: selected.slice(0, 14),
+      crossrefProbes: selected.slice(0, 10),
+      wikiProbes: ranked.slice(0, 5),
+      pubmedProbes: selected.slice(0, 8),
+      pmcPhraseProbes: ranked.slice(0, 3)
     };
   }
 
@@ -1274,7 +1277,7 @@
     return String(s ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   }
 
-  async function fetchBounded(url, userSignal, timeoutMs = 5500) {
+  async function fetchBounded(url, userSignal, timeoutMs = 12000) {
     const ctrl = new AbortController();
     const onUserAbort = () => ctrl.abort();
     if (userSignal) {
@@ -1297,133 +1300,139 @@
     const discoveredPmcIds = new Set();
     const countWork = (dbName) => { byDb[dbName] = (byDb[dbName] || 0) + 1; };
 
-    onStep(26, `Querying ${plan.epmcProbes.length} sentence probes across Europe PMC, CrossRef & Wikipedia...`);
+    onStep(26, `Querying ${plan.epmcProbes.length} sentence probes across PubMed, Europe PMC, CrossRef & Wikipedia...`);
 
-    const fastTasks = [];
-
-    for (const p of plan.epmcProbes) {
-      fastTasks.push(async () => {
-        try {
-          const r = await fetchBounded(
-            `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(p.anchorQuery)}&resultType=core&pageSize=4&format=json`,
-            signal,
-            5500
-          );
-          if (r.ok) {
-            const d = await r.json();
-            for (const it of d?.resultList?.result || []) {
-              const title = stripHtml(it.title);
-              const abs = stripHtml(it.abstractText);
-              if (it.pmcid && it.inEPMC === "Y") {
-                discoveredPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
-              }
-              if (title || abs) {
-                const url = it.doi ? `https://doi.org/${it.doi}` : it.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${it.pmid}/` : "";
-                allWorks.push({ db: "Europe PMC", title, authors: it.authorString || "", url, text: `${title}. ${abs}` });
-              }
+    const epmcTasks = plan.epmcProbes.map((p) => async () => {
+      try {
+        const r = await fetchBounded(
+          `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(p.anchorQuery)}&resultType=core&pageSize=4&format=json`,
+          signal,
+          14000
+        );
+        if (r.ok) {
+          const d = await r.json();
+          const list = d?.resultList?.result || [];
+          for (const it of list) {
+            const title = stripHtml(it.title);
+            const abs = stripHtml(it.abstractText);
+            if (it.pmcid && it.inEPMC === "Y") {
+              discoveredPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
+            }
+            if (title || abs) {
+              const url = it.doi ? `https://doi.org/${it.doi}` : it.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${it.pmid}/` : "";
+              allWorks.push({ db: "Europe PMC", title, authors: it.authorString || "", url, text: `${title}. ${abs}` });
             }
           }
-        } catch (_) {}
-      });
-
-      if (p.phrase && p.phrase.split(/\s+/).length >= 5) {
-        fastTasks.push(async () => {
-          try {
-            const r = await fetchBounded(
+          if (list.length === 0 && p.phrase && p.phrase.split(/\s+/).length >= 5) {
+            const r2 = await fetchBounded(
               `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent('"' + p.phrase + '"')}&resultType=core&pageSize=3&format=json`,
               signal,
-              5000
+              12000
             );
-            if (r.ok) {
-              const d = await r.json();
-              for (const it of d?.resultList?.result || []) {
+            if (r2.ok) {
+              const d2 = await r2.json();
+              for (const it of d2?.resultList?.result || []) {
                 const title = stripHtml(it.title);
                 const abs = stripHtml(it.abstractText);
-                if (it.pmcid) {
-                  discoveredPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
-                }
+                if (it.pmcid) discoveredPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
                 if (title || abs) {
                   const url = it.doi ? `https://doi.org/${it.doi}` : it.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${it.pmid}/` : "";
                   allWorks.push({ db: "Europe PMC", title, authors: it.authorString || "", url, text: `${title}. ${abs}` });
                 }
               }
             }
-          } catch (_) {}
-        });
-      }
-    }
+          }
+        }
+      } catch (_) {}
+    });
 
-    for (const p of plan.crossrefProbes) {
-      fastTasks.push(async () => {
-        try {
-          const r = await fetchBounded(
-            `https://api.crossref.org/works?query=${encodeURIComponent(p.naturalQuery)}&rows=4&select=DOI,title,abstract,author,URL`,
-            signal,
-            5500
-          );
-          if (r.ok) {
-            const d = await r.json();
-            for (const it of d?.message?.items || []) {
-              const title = it.title?.[0] || "";
-              const abs = stripHtml(it.abstract);
-              if (title) {
-                const authors = (it.author || []).slice(0, 4).map((a) => a.family || "").filter(Boolean).join(", ");
-                allWorks.push({
-                  db: "CrossRef",
-                  title,
-                  authors,
-                  url: it.DOI ? `https://doi.org/${it.DOI}` : it.URL || "",
-                  text: `${title}. ${abs}`
-                });
-              }
+    const crossrefTasks = plan.crossrefProbes.slice(0, 5).map((p, idx) => async () => {
+      try {
+        if (idx > 0) await sleep(1020);
+        const r = await fetchBounded(
+          `https://api.crossref.org/works?query=${encodeURIComponent(p.naturalQuery)}&rows=4&select=DOI,title,abstract,author,URL`,
+          signal,
+          12000
+        );
+        if (r.ok) {
+          const d = await r.json();
+          for (const it of d?.message?.items || []) {
+            const title = it.title?.[0] || "";
+            const abs = stripHtml(it.abstract);
+            if (title) {
+              const authors = (it.author || []).slice(0, 4).map((a) => a.family || "").filter(Boolean).join(", ");
+              allWorks.push({
+                db: "CrossRef",
+                title,
+                authors,
+                url: it.DOI ? `https://doi.org/${it.DOI}` : it.URL || "",
+                text: `${title}. ${abs}`
+              });
             }
           }
-        } catch (_) {}
-      });
-    }
+        }
+      } catch (_) {}
+    });
 
     const wikiTitles = new Set();
-    for (const p of plan.wikiProbes) {
-      fastTasks.push(async () => {
-        try {
-          const sr = await fetchBounded(
-            `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(p.wikiQuery)}&srlimit=2&format=json&origin=*`,
-            signal,
-            5000
-          );
-          if (sr.ok) {
-            const sd = await sr.json();
-            (sd?.query?.search || []).slice(0, 2).forEach((h) => {
-              if (h.title) wikiTitles.add(h.title);
-            });
-          }
-        } catch (_) {}
-      });
-    }
+    const wikiTasks = plan.wikiProbes.map((p) => async () => {
+      try {
+        const sr = await fetchBounded(
+          `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(p.wikiQuery)}&srlimit=2&format=json&origin=*`,
+          signal,
+          10000
+        );
+        if (sr.ok) {
+          const sd = await sr.json();
+          (sd?.query?.search || []).slice(0, 2).forEach((h) => {
+            if (h.title) wikiTitles.add(h.title);
+          });
+        }
+      } catch (_) {}
+    });
 
     const pmids = new Set();
-    const pubmedLoopPromise = (async () => {
-      for (const p of plan.pubmedProbes.slice(0, 5)) {
+    const pubmedQueuePromise = (async () => {
+      for (const p of plan.pubmedProbes) {
         if (signal.aborted) return;
         try {
-          await sleep(340);
+          await sleep(360);
           const r = await fetchBounded(
             `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&sort=relevance&term=${encodeURIComponent(p.anchorQuery)}&retmax=5&retmode=json`,
             signal,
-            4500
+            14000
           );
+          let ids = [];
           if (r.ok) {
             const d = await r.json();
-            (d?.esearchresult?.idlist || []).forEach((id) => pmids.add(id));
+            ids = d?.esearchresult?.idlist || [];
+            ids.forEach((id) => pmids.add(id));
+          }
+          if (ids.length === 0 && p.phrase && p.phrase.split(/\s+/).length >= 5) {
+            await sleep(360);
+            const r2 = await fetchBounded(
+              `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&sort=relevance&term=${encodeURIComponent('"' + p.phrase + '"')}&retmax=4&retmode=json`,
+              signal,
+              12000
+            );
+            if (r2.ok) {
+              const d2 = await r2.json();
+              (d2?.esearchresult?.idlist || []).forEach((id) => pmids.add(id));
+            }
           }
         } catch (_) {}
       }
     })();
 
-    await Promise.all([runPool(fastTasks, 8), pubmedLoopPromise]);
+    await Promise.all([
+      runPool(epmcTasks, 2),
+      runPool(crossrefTasks, 1),
+      runPool(wikiTasks, 2),
+      pubmedQueuePromise
+    ]);
     if (signal.aborted) throw new Error("Scan cancelled.");
 
-    onStep(58, "Fetching matched Wikipedia & PubMed records...");
+    onStep(62, "Fetching matched PubMed, Wikipedia & PMC Full-Text records...");
 
     if (wikiTitles.size > 0) {
       const titlesArr = Array.from(wikiTitles).slice(0, 8);
@@ -1431,7 +1440,7 @@
         const er = await fetchBounded(
           `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=${encodeURIComponent(titlesArr.join("|"))}&format=json&origin=*`,
           signal,
-          4500
+          10000
         );
         if (er.ok) {
           const ed = await er.json();
@@ -1452,11 +1461,11 @@
 
     if (pmids.size > 0) {
       try {
-        await sleep(340);
+        await sleep(360);
         const ef = await fetchBounded(
-          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=${Array.from(pmids).slice(0, 24).join(",")}&retmode=xml`,
+          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=${Array.from(pmids).slice(0, 28).join(",")}&retmode=xml`,
           signal,
-          5500
+          14000
         );
         if (ef.ok) {
           const xml = new DOMParser().parseFromString(await ef.text(), "text/xml");
@@ -1483,17 +1492,17 @@
       } catch (_) {}
     }
 
-    onStep(76, "Fetching PubMed Central Full-Text body paragraphs...");
-    for (const p of plan.pmcPhraseProbes.slice(0, 3)) {
+    onStep(78, "Fetching PubMed Central Full-Text body paragraphs...");
+    for (const p of plan.pmcPhraseProbes.slice(0, 2)) {
       if (signal.aborted) throw new Error("Scan cancelled.");
-      if (discoveredPmcIds.size >= 10) break;
+      if (discoveredPmcIds.size >= 8) break;
       try {
-        await sleep(340);
+        await sleep(360);
         const qTerm = p.phrase ? `"${p.phrase}"` : p.anchorQuery;
         const r = await fetchBounded(
           `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pmc&sort=relevance&term=${encodeURIComponent(qTerm)}&retmax=3&retmode=json`,
           signal,
-          5500
+          12000
         );
         if (r.ok) {
           const d = await r.json();
@@ -1504,11 +1513,11 @@
 
     if (discoveredPmcIds.size > 0) {
       try {
-        await sleep(340);
+        await sleep(360);
         const ef = await fetchBounded(
-          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${Array.from(discoveredPmcIds).slice(0, 8).join(",")}&retmode=xml`,
+          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${Array.from(discoveredPmcIds).slice(0, 7).join(",")}&retmode=xml`,
           signal,
-          7500
+          14000
         );
         if (ef.ok) {
           const xml = new DOMParser().parseFromString(await ef.text(), "text/xml");
@@ -2116,12 +2125,17 @@
       .map(([k, v]) => `${k}: ${v}`)
       .join(" · ");
 
+    const onlineZeroWarning =
+      $("chk-online").checked && r.onlineWorksCount === 0
+        ? ` <strong style="color: var(--tier-exact-border);">[Warning: 0 online records reached — make sure you open your live Cloudflare URL directly in a normal browser tab, not inside an embedded preview iframe]</strong>`
+        : "";
+
     $("coverage-banner").innerHTML = `
       <span>
-        <strong>Sentence-Level Coverage:</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
+        <strong>Sentence-Level Coverage (v4.2):</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
         (<strong>${r.parsed.bodyWords.toLocaleString()}</strong> words) independently against
         <strong>${r.totalCandidates.toLocaleString()}</strong> source sentences
-        (${r.onlineWorksCount} online works${dbText ? " — " + esc(dbText) : ""}, ${corpus.length} local corpus docs)
+        (${r.onlineWorksCount} online works${dbText ? " — " + esc(dbText) : ""}, ${corpus.length} local corpus docs)${onlineZeroWarning}
       </span>
       <span class="mono-pill">${r.elapsed}s</span>
     `;
@@ -2239,7 +2253,7 @@
             const tc = tierClasses(m.matchType);
             const simPct = Math.round(m.similarity * 100);
             const srcLink = m.url
-              ? `<a href="${esc(m.url)}" target="_blank" rel="noopener" class="ext-link" onclick="event.stopPropagation()">${esc(m.title)} &nearr;</a>`
+              ? `<a href="${esc(m.url)}" target="_blank" rel="noopener" class="ext-link">${esc(m.title)} &nearr;</a>`
               : `<strong>${esc(m.title)}</strong>`;
             return `
               <div class="flagged-card ${tc.card}" data-jump-sidx="${s.index}">
@@ -2263,7 +2277,8 @@
           .join("");
 
         flaggedList.querySelectorAll("[data-jump-sidx]").forEach((card) => {
-          card.addEventListener("click", () => {
+          card.addEventListener("click", (ev) => {
+            if (ev.target.closest("a")) return;
             const idx = Number(card.dataset.jumpSidx);
             const targetSpan = body.querySelector(`[data-sidx="${idx}"]`);
             inspectSentence(idx, targetSpan);
@@ -2281,7 +2296,7 @@
         .map((src) => {
           const cIdx = ((src.num - 1) % 6) + 1;
           const titleHtml = src.url
-            ? `<a href="${esc(src.url)}" target="_blank" rel="noopener" class="ext-link" onclick="event.stopPropagation()">${esc(src.title)} &nearr;</a>`
+            ? `<a href="${esc(src.url)}" target="_blank" rel="noopener" class="ext-link">${esc(src.title)} &nearr;</a>`
             : `<strong>${esc(src.title)}</strong>`;
           return `
             <div class="source-row" data-srcnum="${src.num}">
@@ -2298,7 +2313,8 @@
         .join("");
 
       srcPane.querySelectorAll("[data-srcnum]").forEach((row) => {
-        row.addEventListener("click", () => {
+        row.addEventListener("click", (ev) => {
+          if (ev.target.closest("a")) return;
           const num = Number(row.dataset.srcnum);
           const firstSent = r.parsed.sentences.find(
             (s) =>
