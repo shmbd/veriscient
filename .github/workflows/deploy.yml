@@ -1,0 +1,47 @@
+name: Deploy VeriScient to Cloudflare Workers
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: cloudflare-veriscient-deploy
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy Static Assets via Wrangler
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Exclude repo metadata from uploaded web assets
+        run: |
+          cat <<'EOF' > .assetsignore
+          .git
+          .github
+          wrangler.jsonc
+          README.md
+          EOF
+
+      - name: Deploy to Cloudflare Workers (100% Traffic)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID_OPT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN secret is not set. Add it in GitHub -> Settings -> Secrets and variables -> Actions -> New repository secret."
+            exit 1
+          fi
+          if [ -n "$CF_ACCOUNT_ID_OPT" ]; then
+            export CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT_ID_OPT"
+          fi
+          npx --yes wrangler@4 deploy
