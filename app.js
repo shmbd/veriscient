@@ -1,5 +1,5 @@
 /* ==========================================================================
-   VeriScient — 8-Stage Sentence, Neural Embedding & Optional LLM Pipeline (v5.3)
+   VeriScient — 8-Stage Sentence, Neural Embedding & Optional LLM Pipeline (v5.4)
    Stage 1: Split submitted document into sentences (and compound sub-clauses)
    Stage 2: Normalize each sentence (lowercase, strip punctuation/spacing, optional lemmatization)
    Stage 3: Search reference database + live web corpus for candidate passages
@@ -288,6 +288,7 @@
     ["economic","financial","fiscal","monetary","market","commercial","cost","expense","expenditure"],
     ["consume","consumption","intake","uptake","ingest","ingestion","absorb","absorption"],
     ["synthesize","synthesis","produce","production","generate","generation","fabricate","manufacture"],
+    ["relationship","relationships","connection","connections","correlation","association","linkage"],
     ["degrade","degradation","decompose","decomposition","breakdown","hydrolysis","catabolism"],
     ["toxicity","toxic","cytotoxic","cytotoxicity","adverse","harmful","deleterious","noxious"],
     ["mortality","death","fatality","lethality"],
@@ -1182,6 +1183,130 @@
       .trim();
   }
 
+  const WINDOW_DISCOURSE_STOP = new Set([
+    "against","according","moreover","additionally","furthermore","notably","despite","following","including"
+  ]);
+
+  // Extract up to 2 non-overlapping, strictly contiguous 5-6 word phrases per sentence for exact quoted Google/PDF search.
+  // Never bridges across (...), [...], ;, :, or quotes, and penalizes PDF fi/fl/ff ligatures & long hyphenation-prone words.
+  function extractContiguousQuotedWindows(sentText) {
+    const unwrapped = String(sentText ?? "")
+      .replace(/\[([^\]]+)\]\(https?:\/\/[^)\s]+\)/g, "$1")
+      .replace(/https?:\/\/\S+/g, " | ");
+
+    let segStr = unwrapped;
+    for (let pass = 0; pass < 3; pass++) {
+      segStr = segStr
+        .replace(/\([^()]*\)/g, " | ")
+        .replace(/\[[^\[\]]*\]/g, " | ");
+    }
+    segStr = segStr.replace(/[;:"“”]/g, " | ");
+
+    const segments = segStr.split("|");
+    const candidates = [];
+
+    for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+      const rawTokens = segments[sIdx]
+        .replace(/[,]/g, " ")
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+
+      if (rawTokens.length < 5) continue;
+      const winLen = rawTokens.length >= 6 ? 6 : 5;
+
+      for (let i = 0; i <= rawTokens.length - winLen; i++) {
+        const slice = rawTokens.slice(i, i + winLen);
+        let score = 10.0 + (winLen === 6 ? 1.4 : 0);
+        let contentCount = 0;
+        let specificCount = 0;
+        let valid = true;
+
+        const cleanWords = [];
+        for (const rawW of slice) {
+          const stripped = rawW.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "");
+          if (!stripped) { valid = false; break; }
+          const low = stripped.toLowerCase();
+          if (stripped.length === 1 && low !== "a") score -= 6.0;
+          if (/[^\x20-\x7E]/.test(rawW) || (/tm$/i.test(stripped) && /\d/.test(stripped))) score -= 5.0;
+          if (/fi|fl|ff/i.test(stripped)) score -= 4.5;
+          if (/[-/]/.test(rawW)) score -= 2.6;
+          if (stripped.length >= 13) score -= 2.2;
+          else if (stripped.length >= 11) score -= 0.7;
+
+          if (!STOP.has(low) && !WINDOW_DISCOURSE_STOP.has(low) && stripped.length >= 3) {
+            contentCount++;
+            if (!PARAPHRASE_VOLATILE.has(low)) {
+              specificCount++;
+              score += 1.6;
+            } else {
+              score += 0.5;
+            }
+            if (/\d/.test(stripped)) score += 1.4;
+          }
+          cleanWords.push(stripped);
+        }
+
+        if (!valid || contentCount < 3) continue;
+        candidates.push({
+          phrase: cleanWords.join(" "),
+          segIdx: sIdx,
+          start: i,
+          end: i + winLen,
+          score,
+          contentCount,
+          specificCount
+        });
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    const picked = [];
+    for (const c of candidates) {
+      if (picked.length === 0) {
+        picked.push(c);
+      } else if (picked.length < 2) {
+        const first = picked[0];
+        const overlaps = c.segIdx === first.segIdx && Math.min(c.end, first.end) - Math.max(c.start, first.start) >= 2;
+        if (!overlaps) {
+          picked.push(c);
+          break;
+        }
+      }
+    }
+    return picked;
+  }
+
+  function canonicalWebUrlKey(rawUrl) {
+    const u = String(rawUrl ?? "").trim();
+    if (!u) return "";
+    const rgPub = u.match(/researchgate\.net\/publication\/(\d+)/i);
+    if (rgPub) return `rg_pub_${rgPub[1]}`;
+    const bioRxiv = u.match(/(?:biorxiv|medrxiv)\.org\/content\/(10\.1101\/[0-9.]+)/i);
+    if (bioRxiv) return `rxiv_${bioRxiv[1]}`;
+    return u.toLowerCase().replace(/[?#].*$/, "").replace(/\/+$/, "");
+  }
+
+  function resolveCleanWebTitle(rawTitle, rawUrl) {
+    let t = stripHtml(rawTitle || "").replace(/^\(\s*PDF\s*\)\s*/i, "").trim();
+    const rgSlug = String(rawUrl ?? "").match(/researchgate\.net\/publication\/\d+_([A-Za-z0-9_-]{18,})/i);
+    if (rgSlug && (!t || /\.\.\.$|…$/.test(t))) {
+      const fromSlug = rgSlug[1].replace(/_/g, " ").replace(/\s+/g, " ").trim();
+      if (fromSlug.split(" ").length >= 5) t = fromSlug;
+    }
+    return t || rawUrl || "Web / PDF Source";
+  }
+
+  function canonicalTitlePrefixKey(cleanTitle) {
+    const words = String(cleanTitle ?? "")
+      .toLowerCase()
+      .replace(/\.\.\.$|…$/g, " ")
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !STOP.has(w));
+    return words.length >= 5 ? `title_${words.slice(0, 6).join("_")}` : "";
+  }
+
   async function stage3QueryOnlineCorpus(sentences, webSearchConfig, signal, onStep, rawSubmittedText = "") {
     const plan = buildMosaicSearchPlan(sentences);
     const allWorks = [];
@@ -1362,6 +1487,7 @@
     })();
 
     // Stage 3b (Optional): Deep Web & PDF Search via Google (Serper.dev) or Tavily for non-PMC publisher body text & PDFs
+    const verifiedPassages = [];
     const webSearchPromise = (async () => {
       if (!webSearchConfig?.enabled) return;
       if (!webSearchConfig.apiKey) {
@@ -1371,27 +1497,35 @@
       const provider = webSearchConfig.provider || "serper";
       const apiKey = webSearchConfig.apiKey;
 
-      // Build sentence-level probes covering up to 28 sentences across all paragraphs
-      const wsProbes = sentences
-        .filter((s) => s.wordCount >= 7 && !s.boilerplate)
-        .slice(0, 28)
+      const wsItems = sentences
+        .filter((s) => s.wordCount >= 6 && !s.boilerplate)
+        .slice(0, 36)
         .map((s) => {
-          const clean = stripInlineCitations(s.text).replace(/[^\w\s-]/g, " ").replace(/\s+/g, " ").trim();
-          const words = clean.split(" ");
-          return words.slice(0, 14).join(" ");
+          const windows = extractContiguousQuotedWindows(s.text);
+          const cleanUnquoted = stripInlineCitations(s.text)
+            .replace(/[^\w\s-]/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .split(" ")
+            .slice(0, 12)
+            .join(" ");
+          return { s, windows, cleanUnquoted };
         });
 
       let authErr = "";
-      const webTasks = wsProbes.map((queryStr) => async () => {
-        if (authErr) return;
-        try {
-          if (provider === "tavily") {
+
+      if (provider === "tavily") {
+        const tavilyTasks = wsItems.slice(0, 28).map((item) => async () => {
+          if (authErr) return;
+          const qStr = item.windows[0] ? `"${item.windows[0].phrase}"` : item.cleanUnquoted;
+          if (!qStr) return;
+          try {
             const tr = await fetchBoundedWithInit("https://api.tavily.com/search", signal, 12000, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 api_key: apiKey,
-                query: queryStr,
+                query: qStr,
                 search_depth: "advanced",
                 include_raw_content: true,
                 max_results: 5
@@ -1403,51 +1537,273 @@
             }
             if (tr.ok) {
               const td = await tr.json();
-              for (const item of td?.results || []) {
-                const body = cleanWebPdfSnippet(`${item.content || ""}\n${(item.raw_content || "").slice(0, 18000)}`);
+              for (const r of td?.results || []) {
+                const body = cleanWebPdfSnippet(`${r.content || ""}\n${(r.raw_content || "").slice(0, 18000)}`);
                 if (body.length >= 25) {
                   allWorks.push({
                     db: "Tavily Web / PDF",
-                    title: item.title || item.url || "Web Source",
+                    title: resolveCleanWebTitle(r.title, r.url),
                     authors: "",
-                    url: item.url || "",
+                    url: r.url || "",
                     text: body
                   });
                 }
               }
             }
-          } else {
-            const sr = await fetchBoundedWithInit("https://google.serper.dev/search", signal, 11000, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "X-API-KEY": apiKey
-              },
-              body: JSON.stringify({ q: queryStr, num: 6 })
+          } catch (_) {}
+        });
+        await runPool(tavilyTasks, 4);
+        if (authErr) webSearchNote = authErr;
+        return;
+      }
+
+      // Serper.dev Google Search: Two-Pass Exact-Quote PDF/Web Discovery + Unquoted Semantic Fallback
+      const querySerper = async (q, num = 5) => {
+        if (authErr || !q) return [];
+        const sr = await fetchBoundedWithInit("https://google.serper.dev/search", signal, 10000, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-API-KEY": apiKey
+          },
+          body: JSON.stringify({ q, num })
+        });
+        if (sr.status === 401 || sr.status === 403) {
+          authErr = `Serper API key rejected (HTTP ${sr.status}).`;
+          return [];
+        }
+        if (!sr.ok) return [];
+        const sd = await sr.json();
+        const organic = Array.isArray(sd?.organic) ? sd.organic : [];
+        for (const it of organic) {
+          const snippet = cleanWebPdfSnippet(it.snippet || "");
+          if (snippet.length >= 25) {
+            allWorks.push({
+              db: "Google Web / PDF",
+              title: resolveCleanWebTitle(it.title, it.link),
+              authors: "",
+              url: it.link || "",
+              text: snippet
             });
-            if (sr.status === 401 || sr.status === 403) {
-              authErr = `Serper API key rejected (HTTP ${sr.status}).`;
-              return;
+          }
+        }
+        return organic;
+      };
+
+      const docSentHits = new Map(); // canonicalKey -> Set<sentenceIndex>
+      const docMeta = new Map(); // canonicalKey -> { title, url, hits }
+      const registerExactHits = (sIdx, organic) => {
+        for (const it of organic) {
+          const cleanTitle = resolveCleanWebTitle(it.title, it.link);
+          const uKey = canonicalWebUrlKey(it.link);
+          const tKey = canonicalTitlePrefixKey(cleanTitle);
+          for (const key of [uKey, tKey]) {
+            if (!key) continue;
+            if (!docSentHits.has(key)) docSentHits.set(key, new Set());
+            docSentHits.get(key).add(sIdx);
+            const cur = docMeta.get(key);
+            const sz = docSentHits.get(key).size;
+            if (!cur || cleanTitle.length > cur.title.length || sz > cur.hits) {
+              docMeta.set(key, { title: cleanTitle, url: it.link || "", hits: sz });
             }
-            if (sr.ok) {
-              const sd = await sr.json();
-              for (const item of sd?.organic || []) {
-                const snippet = cleanWebPdfSnippet(item.snippet || "");
-                if (snippet.length >= 25) {
-                  allWorks.push({
-                    db: "Google Web / PDF",
-                    title: item.title || item.link || "Web Result",
-                    authors: "",
-                    url: item.link || "",
-                    text: snippet
-                  });
-                }
-              }
+          }
+        }
+      };
+
+      const exactQuoteRecords = new Map(); // sentenceIndex -> { item, winObj, organic, wasAnchored }
+
+      // Pass 1: Parallel exact-quoted 6-word window probes (falling back to 2nd window, then unquoted query for paraphrases)
+      const pass1Tasks = wsItems.map((entry) => async () => {
+        if (authErr) return;
+        try {
+          let matchedWin = null;
+          let organic = [];
+
+          if (entry.windows.length > 0) {
+            organic = await querySerper(`"${entry.windows[0].phrase}"`, 5);
+            if (organic.length > 0) {
+              matchedWin = entry.windows[0];
+            } else if (entry.windows.length > 1) {
+              organic = await querySerper(`"${entry.windows[1].phrase}"`, 5);
+              if (organic.length > 0) matchedWin = entry.windows[1];
             }
+          }
+
+          if (matchedWin && organic.length > 0) {
+            exactQuoteRecords.set(entry.s.index, {
+              entry,
+              winObj: matchedWin,
+              organic,
+              wasAnchored: false
+            });
+            registerExactHits(entry.s.index, organic);
+          } else if (entry.cleanUnquoted) {
+            // Both exact quotes returned 0 hits -> run unquoted semantic query so 384-d MiniLM catches paraphrases
+            await querySerper(entry.cleanUnquoted, 5);
           }
         } catch (_) {}
       });
-      await runPool(webTasks, 4);
+
+      await runPool(pass1Tasks, 5);
+      if (authErr) {
+        webSearchNote = authErr;
+        return;
+      }
+
+      // Identify dominant coherent document(s) matched by >= 2 distinct exact-quoted sentences
+      const coherentKeys = new Set();
+      let topCoherentKey = "";
+      let topCoherentHits = 0;
+      for (const [key, sSet] of docSentHits.entries()) {
+        if (sSet.size >= 2) {
+          coherentKeys.add(key);
+          if (sSet.size > topCoherentHits) {
+            topCoherentHits = sSet.size;
+            topCoherentKey = key;
+          }
+        }
+      }
+
+      const itemHitsCoherentDoc = (organicList) =>
+        organicList.some((it) => {
+          const uKey = canonicalWebUrlKey(it.link);
+          const tKey = canonicalTitlePrefixKey(resolveCleanWebTitle(it.title, it.link));
+          return (uKey && coherentKeys.has(uKey)) || (tKey && coherentKeys.has(tKey));
+        });
+
+      // Pass 2: For sentences whose generic 6-word phrase ranked general sites above the coherent source PDF,
+      // verify whether the coherent source PDF also contains that exact 6-word phrase using its distinctive title anchor.
+      if (topCoherentKey && topCoherentHits >= 2) {
+        const domMeta = docMeta.get(topCoherentKey);
+        const topKeys = new Set([topCoherentKey]);
+        const domUKey = canonicalWebUrlKey(domMeta?.url);
+        const domTKey = canonicalTitlePrefixKey(domMeta?.title);
+        if (domUKey) topKeys.add(domUKey);
+        if (domTKey) topKeys.add(domTKey);
+
+        const itemHitsTopDoc = (organicList) =>
+          organicList.some((it) => {
+            const uKey = canonicalWebUrlKey(it.link);
+            const tKey = canonicalTitlePrefixKey(resolveCleanWebTitle(it.title, it.link));
+            return (uKey && topKeys.has(uKey)) || (tKey && topKeys.has(tKey));
+          });
+
+        const docWordFreq = new Map();
+        for (const s of sentences) {
+          for (const t of s.toks || []) {
+            if (!t.stop && t.norm.length >= 5) {
+              docWordFreq.set(t.norm, (docWordFreq.get(t.norm) || 0) + 1);
+            }
+          }
+        }
+        const titleTokens = String(domMeta?.title || "")
+          .replace(/[^A-Za-z0-9\s-]/g, " ")
+          .split(/\s+/)
+          .filter((w) => w.length >= 5 && !STOP.has(w.toLowerCase()) && !PARAPHRASE_VOLATILE.has(w.toLowerCase()));
+
+        let anchorWord = "";
+        let bestAnchorScore = -1;
+        for (const w of titleTokens) {
+          const low = w.toLowerCase();
+          const df = docWordFreq.get(low) || 0;
+          const sc = (df >= 2 ? 5.0 + Math.min(4, df * 0.4) : 0) + (/^[A-Z]/.test(w) ? 1.5 : 0) + Math.min(2.0, w.length * 0.18);
+          if (sc > bestAnchorScore) {
+            bestAnchorScore = sc;
+            anchorWord = w;
+          }
+        }
+
+        if (anchorWord) {
+          const pass2Entries = wsItems
+            .filter((entry) => {
+              if (!entry.windows.length) return false;
+              const rec = exactQuoteRecords.get(entry.s.index);
+              return !rec || !itemHitsTopDoc(rec.organic);
+            })
+            .slice(0, 16);
+
+          const pass2Tasks = pass2Entries.map((entry) => async () => {
+            if (authErr) return;
+            try {
+              for (const winObj of entry.windows) {
+                if (winObj.phrase.toLowerCase().includes(anchorWord.toLowerCase())) continue;
+                const org2 = await querySerper(`"${winObj.phrase}" ${anchorWord}`, 5);
+                if (org2.length > 0 && itemHitsTopDoc(org2)) {
+                  exactQuoteRecords.set(entry.s.index, {
+                    entry,
+                    winObj,
+                    organic: org2,
+                    wasAnchored: true
+                  });
+                  registerExactHits(entry.s.index, org2);
+                  break;
+                }
+              }
+            } catch (_) {}
+          });
+          await runPool(pass2Tasks, 5);
+        }
+      }
+
+      // Refresh coherent set after Pass 2
+      for (const [key, sSet] of docSentHits.entries()) {
+        if (sSet.size >= 2) coherentKeys.add(key);
+      }
+
+      // Synthesize verified candidate passages when publisher/ResearchGate <meta description> overrides item.snippet
+      for (const rec of exactQuoteRecords.values()) {
+        const { entry, winObj, organic, wasAnchored } = rec;
+        const s = entry.s;
+
+        let chosenItem = null;
+        let bestHits = -1;
+        for (const it of organic) {
+          const cTitle = resolveCleanWebTitle(it.title, it.link);
+          const uKey = canonicalWebUrlKey(it.link);
+          const tKey = canonicalTitlePrefixKey(cTitle);
+          const uHits = uKey ? (docSentHits.get(uKey)?.size || 0) : 0;
+          const tHits = tKey ? (docSentHits.get(tKey)?.size || 0) : 0;
+          const maxH = Math.max(uHits, tHits);
+          const isCoherent = maxH >= 2;
+          const isUniqueUnanchored = !wasAnchored && organic.length <= 2 && winObj.specificCount >= 2;
+
+          if ((isCoherent || isUniqueUnanchored) && maxH > bestHits) {
+            bestHits = maxH;
+            chosenItem = { it, cTitle, tKey };
+          }
+        }
+
+        if (!chosenItem) continue;
+        const { it, cTitle, tKey } = chosenItem;
+        const canonicalMeta = (tKey && docMeta.get(tKey)) || null;
+        const finalTitle = canonicalMeta && canonicalMeta.title.length > cTitle.length ? canonicalMeta.title : cTitle;
+        const finalUrl = it.link || canonicalMeta?.url || "";
+        const cleanSnippet = cleanWebPdfSnippet(it.snippet || "");
+
+        // Check if Google's snippet already includes the matched body sentence or was replaced by an abstract <meta description>
+        const snippetLow = cleanSnippet.toLowerCase();
+        const contentTokens = (s.toks || []).filter((t) => !t.stop && t.norm.length >= 4);
+        let tokHits = 0;
+        for (const t of contentTokens) {
+          if (snippetLow.includes(t.norm.slice(0, Math.min(t.norm.length, 6)))) tokHits++;
+        }
+        const snippetCoversSentence = contentTokens.length > 0 && tokHits / contentTokens.length >= 0.65;
+
+        verifiedPassages.push({
+          db: "Google Web / PDF",
+          cat: "online",
+          title: finalTitle,
+          authors: "",
+          url: finalUrl,
+          text: stripInlineCitations(s.text),
+          displayText: snippetCoversSentence
+            ? cleanSnippet
+            : cleanSnippet
+            ? `[Verified exact full-text phrase "${winObj.phrase}" in indexed PDF/page] ${cleanSnippet}`
+            : `[Verified exact full-text phrase "${winObj.phrase}" in indexed PDF/page]`
+        });
+      }
+
       if (authErr) webSearchNote = authErr;
     })();
 
@@ -1613,7 +1969,14 @@
       countWork(w.db);
       deduped.push(w);
     }
-    return { works: deduped, byDb, webSearchNote };
+    for (const vp of verifiedPassages) {
+      const k = `${vp.db}::${(vp.url || vp.title).toLowerCase()}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        countWork(vp.db);
+      }
+    }
+    return { works: deduped, verifiedPassages, byDb, webSearchNote };
   }
 
   // ==================== STAGE 4 & STAGE 5: CANDIDATE COMPARISON + STRING & EMBEDDING SCORING ====================
@@ -2087,7 +2450,7 @@
               title: cand.title,
               authors: cand.authors,
               url: cand.url,
-              matchedText: cand.text,
+              matchedText: cand.displayText || cand.text,
               candCleanEmbed: cand.cleanForEmbedding
             };
             if (al.similarity >= 0.99 && al.matchType === "exact") break;
@@ -2127,7 +2490,7 @@
                 title: cand.title,
                 authors: cand.authors,
                 url: cand.url,
-                matchedText: cand.text,
+                matchedText: cand.displayText || cand.text,
                 clauseText: cl.text
               };
             }
@@ -2278,7 +2641,7 @@
           title: cand.title,
           authors: cand.authors,
           url: cand.url,
-          matchedText: cand.text
+          matchedText: cand.displayText || cand.text
         };
 
         if (passesParaGate && candidateMatchObj.similarity > bestParaScore) {
@@ -2928,6 +3291,12 @@ Respond ONLY with valid JSON:
             }
           }
         }
+        if (Array.isArray(res3.verifiedPassages)) {
+          for (const vp of res3.verifiedPassages) {
+            rawCandidatePool.push(vp);
+          }
+        }
+        onlineWorksCount = Object.values(dbSummary).reduce((a, b) => a + b, 0) || res3.works.length;
       }
 
       if (signal.aborted) throw new Error("Scan cancelled.");
@@ -3067,7 +3436,7 @@ Respond ONLY with valid JSON:
     const embTag = r.neuralUsed ? "384-d MiniLM-L6 Embeddings" : "Hybrid Vector Embeddings";
     $("coverage-banner").innerHTML = `
       <span>
-        <strong>8-Stage Pipeline Complete (v5.3 · ${esc(embTag)}):</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
+        <strong>8-Stage Pipeline Complete (v5.4 · ${esc(embTag)}):</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
         (<strong>${r.parsed.bodyWords.toLocaleString()}</strong> words) against
         <strong>${r.totalCandidates.toLocaleString()}</strong> candidate passages
         (${r.onlineWorksCount} online works${dbText ? " — " + esc(dbText) : ""}, ${corpus.length} local reference docs)${onlineZeroWarning}${wsWarning}
