@@ -457,8 +457,10 @@
 
   function stripInlineCitations(text) {
     return String(text ?? "")
+      .replace(/\[([^\]]+)\]\(https?:\/\/[^)\s]+\)/g, "$1")
+      .replace(/https?:\/\/\S+/g, " ")
       .replace(/\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]/g, " ")
-      .replace(/\((?:[A-Z][A-Za-z'-]+(?:\s+(?:et\s+al\.?|and\s+[A-Z][A-Za-z'-]+|&\s*[A-Z][A-Za-z'-]+))?,?\s*\d{4}[a-z]?(?:\s*;\s*[^)]*)?)\)/g, " ")
+      .replace(/\((?:[A-Z][A-Za-z\u00C0-\u017F'-]+(?:\s+(?:et\s+al\.?|and\s+[A-Z][A-Za-z\u00C0-\u017F'-]+|&\s*[A-Z][A-Za-z\u00C0-\u017F'-]+))?,?\s*\d{4}[a-z]?(?:\s*[,;]\s*)?)+\)/g, " ")
       .replace(/\s+/g, " ")
       .trim();
   }
@@ -733,6 +735,7 @@
   function normalizeUnicodeLayout(t) {
     return String(t ?? "")
       .replace(/\r\n/g, "\n")
+      .replace(/\[([^\]]+)\]\(https?:\/\/[^)\s]+\)/g, "$1")
       .replace(/[\u2009\u202f\u00a0]/g, " ")
       .replace(/[\u2010\u2011\u2012\u2013\u2014\u2212]/g, "-")
       .replace(/\ufb01/g, "fi")
@@ -3078,7 +3081,7 @@ Respond ONLY with valid JSON:
     (terms || []).forEach((t) => {
       if (t.length < 3) return;
       const safe = t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      out = out.replace(new RegExp(`\\b(${safe})\\w*\\b`, "gi"), '<span class="term-hit">$1</span>');
+      out = out.replace(new RegExp(`\\b(${safe}\\w*)\\b`, "gi"), '<span class="term-hit">$1</span>');
     });
     return out;
   }
