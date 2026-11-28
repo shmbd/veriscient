@@ -1,5 +1,5 @@
 /* ==========================================================================
-   VeriScient — 8-Stage Sentence, Neural Embedding & Optional LLM Pipeline (v5.0)
+   VeriScient — 8-Stage Sentence, Neural Embedding & Optional LLM Pipeline (v5.2)
    Stage 1: Split submitted document into sentences (and compound sub-clauses)
    Stage 2: Normalize each sentence (lowercase, strip punctuation/spacing, optional lemmatization)
    Stage 3: Search reference database + live web corpus for candidate passages
@@ -1142,12 +1142,19 @@
       crossrefProbes: selected.slice(0, 10),
       wikiProbes: ranked.slice(0, 5),
       pubmedProbes: selected.slice(0, 8),
-      pmcPhraseProbes: ranked.slice(0, 3)
+      pmcPhraseProbes: selected.slice(0, 8),
+      webSearchProbes: selected.slice(0, 10)
     };
   }
 
   function stripHtml(s) {
-    return String(s ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    return String(s ?? "")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\ue62e|\ufb01/g, "fi")
+      .replace(/\ufb02/g, "fl")
+      .replace(/([a-z])-\s+([a-z])/g, "$1$2")
+      .replace(/\s+/g, " ")
+      .trim();
   }
 
   async function fetchBounded(url, userSignal, timeoutMs = 12000) {
@@ -1166,14 +1173,39 @@
     }
   }
 
-  async function stage3QueryOnlineCorpus(sentences, signal, onStep) {
+  async function stage3QueryOnlineCorpus(sentences, webSearchConfig, signal, onStep, rawSubmittedText = "") {
     const plan = buildMosaicSearchPlan(sentences);
     const allWorks = [];
     const byDb = {};
     const discoveredPmcIds = new Set();
+    const preprintDoisToHydrate = new Set();
     const countWork = (dbName) => { byDb[dbName] = (byDb[dbName] || 0) + 1; };
 
-    onStep(24, `Stage 3: Searching web corpus (${plan.epmcProbes.length} sentence queries across PubMed, Europe PMC, CrossRef & Wikipedia)...`);
+    onStep(24, `Stage 3: Searching scholarly & web corpus (${plan.epmcProbes.length} sentence probes)...`);
+
+    // 0. If pasted text contained publisher PII or DOI links, resolve metadata via CrossRef
+    const piiMatches = Array.from(new Set((rawSubmittedText.match(/article\/pii\/(S[0-9X]{16,18})/gi) || []).map((m) => m.split("/").pop())));
+    for (const pii of piiMatches.slice(0, 2)) {
+      try {
+        const cr = await fetchBounded(`https://api.crossref.org/works?filter=alternative-id:${encodeURIComponent(pii)}&rows=1`, signal, 8000);
+        if (cr.ok) {
+          const cd = await cr.json();
+          const it = cd?.message?.items?.[0];
+          if (it?.title?.[0]) {
+            const title = it.title[0];
+            const abs = stripHtml(it.abstract);
+            const authors = (it.author || []).slice(0, 4).map((a) => a.family || "").filter(Boolean).join(", ");
+            allWorks.push({
+              db: "CrossRef (Linked PII)",
+              title,
+              authors,
+              url: it.DOI ? `https://doi.org/${it.DOI}` : `https://www.sciencedirect.com/science/article/pii/${pii}`,
+              text: `${title}. ${abs}`
+            });
+          }
+        }
+      } catch (_) {}
+    }
 
     const epmcTasks = plan.epmcProbes.map((p) => async () => {
       try {
@@ -1194,8 +1226,11 @@
             for (const it of list) {
               const title = stripHtml(it.title);
               const abs = stripHtml(it.abstractText);
-              if (it.pmcid && it.inEPMC === "Y") {
+              if (it.pmcid && (it.inEPMC === "Y" || it.inPMC === "Y")) {
                 discoveredPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
+              }
+              if (it.source === "PPR" && !abs && it.doi && /^10\.1101\//.test(it.doi)) {
+                preprintDoisToHydrate.add(it.doi);
               }
               if (title || abs) {
                 const url = it.doi ? `https://doi.org/${it.doi}` : it.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${it.pmid}/` : "";
@@ -1206,7 +1241,8 @@
           if (totalFound >= 3) break;
         }
 
-        if (totalFound === 0 && p.phrase && p.phrase.split(/\s+/).length >= 5) {
+        // Phrase search across Europe PMC full-text index to discover Open-Access PMCIDs with matching body sentences!
+        if (p.phrase && p.phrase.split(/\s+/).length >= 5) {
           const r2 = await fetchBounded(
             `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent('"' + p.phrase + '"')}&resultType=core&pageSize=3&format=json`,
             signal,
@@ -1239,8 +1275,11 @@
         if (r.ok) {
           const d = await r.json();
           for (const it of d?.message?.items || []) {
-            const title = it.title?.[0] || "";
+            const title = stripHtml(it.title?.[0] || "");
             const abs = stripHtml(it.abstract);
+            if (it.DOI && /^10\.1101\//.test(it.DOI) && !abs) {
+              preprintDoisToHydrate.add(it.DOI);
+            }
             if (title) {
               const authors = (it.author || []).slice(0, 4).map((a) => a.family || "").filter(Boolean).join(", ");
               allWorks.push({
@@ -1319,15 +1358,108 @@
       }
     })();
 
+    // Stage 3b (Optional): Deep Web & PDF Search via Google (Serper.dev) or Tavily for non-PMC publisher body text & PDFs
+    const webSearchPromise = (async () => {
+      if (!webSearchConfig?.enabled || !webSearchConfig?.apiKey) return;
+      const provider = webSearchConfig.provider || "serper";
+      const apiKey = webSearchConfig.apiKey;
+      const webTasks = plan.webSearchProbes.map((p) => async () => {
+        const queryStr = p.phrase ? `"${p.phrase}"` : p.naturalQuery;
+        try {
+          if (provider === "tavily") {
+            const tr = await fetchBoundedWithInit("https://api.tavily.com/search", signal, 15000, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                api_key: apiKey,
+                query: queryStr,
+                search_depth: "advanced",
+                include_raw_content: true,
+                max_results: 5
+              })
+            });
+            if (tr.ok) {
+              const td = await tr.json();
+              for (const item of td?.results || []) {
+                const body = stripHtml(`${item.content || ""}\n${(item.raw_content || "").slice(0, 18000)}`);
+                if (body.length >= 30) {
+                  allWorks.push({
+                    db: "Tavily Web / PDF",
+                    title: item.title || item.url || "Web Source",
+                    authors: "",
+                    url: item.url || "",
+                    text: body.replace(/\.\.\.+/g, ". ")
+                  });
+                }
+              }
+            }
+          } else {
+            // Serper.dev Google Search JSON API (indexes ResearchGate PDFs, bioRxiv PDFs, ScienceDirect, Springer, theses & web)
+            const sr = await fetchBoundedWithInit("https://google.serper.dev/search", signal, 14000, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-API-KEY": apiKey
+              },
+              body: JSON.stringify({ q: queryStr, num: 6 })
+            });
+            if (sr.ok) {
+              const sd = await sr.json();
+              for (const item of sd?.organic || []) {
+                const snippet = stripHtml(item.snippet || "");
+                if (snippet.length >= 25) {
+                  allWorks.push({
+                    db: "Google Web / PDF",
+                    title: item.title || item.link || "Web Result",
+                    authors: "",
+                    url: item.link || "",
+                    text: `${item.title || ""}. ${snippet.replace(/\.\.\.+/g, ". ")}`
+                  });
+                }
+              }
+            }
+          }
+        } catch (_) {}
+      });
+      await runPool(webTasks, 3);
+    })();
+
     await Promise.all([
       runPool(epmcTasks, 2),
       runPool(crossrefTasks, 1),
       runPool(wikiTasks, 2),
-      pubmedQueuePromise
+      pubmedQueuePromise,
+      webSearchPromise
     ]);
     if (signal.aborted) throw new Error("Scan cancelled.");
 
-    onStep(56, "Stage 3: Fetching candidate passages from PubMed, Wikipedia & PMC Full-Text...");
+    onStep(56, "Stage 3: Hydrating bioRxiv preprints, PubMed, Wikipedia & Full-Text XML...");
+
+    // Hydrate full structured abstracts for discovered bioRxiv/medRxiv preprints (empty in Europe PMC PPR)
+    if (preprintDoisToHydrate.size > 0) {
+      const preTasks = Array.from(preprintDoisToHydrate).slice(0, 4).map((doi) => async () => {
+        for (const srv of ["biorxiv", "medrxiv"]) {
+          try {
+            const br = await fetchBounded(`https://api.biorxiv.org/details/${srv}/${encodeURIComponent(doi)}`, signal, 9000);
+            if (br.ok) {
+              const bd = await br.json();
+              const item = bd?.collection?.[bd.collection.length - 1];
+              if (item?.abstract) {
+                allWorks.push({
+                  db: "bioRxiv / medRxiv",
+                  title: stripHtml(item.title || doi),
+                  authors: item.authors || "",
+                  url: `https://doi.org/${doi}`,
+                  text: `${stripHtml(item.title || "")}. ${stripHtml(item.abstract)}`
+                });
+                break;
+              }
+            }
+          } catch (_) {}
+        }
+      });
+      await runPool(preTasks, 2);
+    }
 
     if (wikiTitles.size > 0) {
       const titlesArr = Array.from(wikiTitles).slice(0, 8);
@@ -1387,10 +1519,10 @@
       } catch (_) {}
     }
 
-    onStep(68, "Stage 3: Fetching PubMed Central Full-Text body passages...");
-    for (const p of plan.pmcPhraseProbes.slice(0, 2)) {
+    onStep(68, "Stage 3: Fetching Open-Access Full-Text XML body sections...");
+    for (const p of plan.pmcPhraseProbes.slice(0, 4)) {
       if (signal.aborted) throw new Error("Scan cancelled.");
-      if (discoveredPmcIds.size >= 8) break;
+      if (discoveredPmcIds.size >= 11) break;
       try {
         await sleep(360);
         const qTerm = p.phrase ? `"${p.phrase}"` : p.anchorQuery;
@@ -1407,49 +1539,71 @@
     }
 
     if (discoveredPmcIds.size > 0) {
-      try {
-        await sleep(360);
-        const ef = await fetchBounded(
-          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${Array.from(discoveredPmcIds).slice(0, 7).join(",")}&retmode=xml`,
-          signal,
-          14000
-        );
-        if (ef.ok) {
-          const xml = new DOMParser().parseFromString(await ef.text(), "text/xml");
-          Array.from(xml.getElementsByTagName("article")).forEach((art) => {
-            const title = art.getElementsByTagName("article-title")[0]?.textContent?.replace(/\s+/g, " ").trim() || "PubMed Central Article";
-            let pmc = "";
+      // Fetch full-text body XML directly from fast CORS-enabled Europe PMC REST endpoint (up to 10 full-text papers)
+      const pmcList = Array.from(discoveredPmcIds).slice(0, 10);
+      const fullTextTasks = pmcList.map((rawId) => async () => {
+        const cleanId = String(rawId).replace(/^PMC/i, "");
+        try {
+          const rx = await fetchBounded(
+            `https://www.ebi.ac.uk/europepmc/webservices/rest/PMC${cleanId}/fullTextXML`,
+            signal,
+            14000
+          );
+          if (rx.ok) {
+            const xml = new DOMParser().parseFromString(await rx.text(), "text/xml");
+            const title =
+              xml.getElementsByTagName("article-title")[0]?.textContent?.replace(/\s+/g, " ").trim() ||
+              `PMC${cleanId} Full-Text Article`;
             let doi = "";
-            Array.from(art.getElementsByTagName("article-id")).forEach((aid) => {
-              if (aid.getAttribute("pub-id-type") === "pmc") pmc = aid.textContent.trim();
+            Array.from(xml.getElementsByTagName("article-id")).forEach((aid) => {
               if (aid.getAttribute("pub-id-type") === "doi") doi = aid.textContent.trim();
             });
-            const authors = Array.from(art.getElementsByTagName("surname"))
+            const authors = Array.from(xml.getElementsByTagName("surname"))
               .slice(0, 4)
               .map((n) => n.textContent.trim())
               .filter(Boolean)
               .join(", ");
-            const paras = Array.from(art.getElementsByTagName("p"))
+            const paras = Array.from(xml.getElementsByTagName("p"))
               .map((p) => p.textContent.replace(/\s+/g, " ").trim())
               .filter((t) => t.split(/\s+/).length >= 6)
-              .slice(0, 120);
+              .slice(0, 260);
             if (paras.length) {
               allWorks.push({
                 db: "PMC Full-Text",
                 title,
                 authors,
-                url: pmc ? `https://pmc.ncbi.nlm.nih.gov/articles/PMC${pmc.replace(/^PMC/i, "")}/` : doi ? `https://doi.org/${doi}` : "",
+                url: `https://pmc.ncbi.nlm.nih.gov/articles/PMC${cleanId}/`,
                 text: paras.join("\n")
               });
+              return;
             }
-          });
+          }
+        } catch (_) {}
+      });
+      await runPool(fullTextTasks, 3);
+    }
+
+    // Merge multiple Google/Tavily snippets sharing the same URL into cohesive multi-sentence candidate works
+    const mergedWorks = [];
+    const byUrlMap = new Map();
+    for (const w of allWorks) {
+      if ((w.db === "Google Web / PDF" || w.db === "Tavily Web / PDF") && w.url) {
+        const uk = `${w.db}::${w.url.toLowerCase()}`;
+        if (byUrlMap.has(uk)) {
+          byUrlMap.get(uk).text += `\n${w.text}`;
+          continue;
         }
-      } catch (_) {}
+        const clone = { ...w };
+        byUrlMap.set(uk, clone);
+        mergedWorks.push(clone);
+      } else {
+        mergedWorks.push(w);
+      }
     }
 
     const deduped = [];
     const seen = new Set();
-    for (const w of allWorks) {
+    for (const w of mergedWorks) {
       const k = `${w.db}::${(w.url || w.title).toLowerCase()}`;
       if (seen.has(k)) continue;
       seen.add(k);
@@ -2326,6 +2480,45 @@
     });
   });
 
+  // Step 3b Deep Web & PDF Search Drawer toggle & persistence
+  const WEB_SEARCH_KEY = "veriscient_websearch_v1";
+  const chkWebSearch = $("chk-web-search");
+  const webSearchDrawer = $("web-search-drawer");
+  try {
+    const savedWs = JSON.parse(localStorage.getItem(WEB_SEARCH_KEY) || "null");
+    if (savedWs) {
+      if (savedWs.provider && $("web-search-provider")) $("web-search-provider").value = savedWs.provider;
+      if (savedWs.apiKey && $("web-search-key")) $("web-search-key").value = savedWs.apiKey;
+      if (savedWs.enabled && chkWebSearch) chkWebSearch.checked = true;
+    }
+  } catch (_) {}
+
+  function syncWebSearchDrawer() {
+    if (!chkWebSearch || !webSearchDrawer) return;
+    webSearchDrawer.classList.toggle("open", chkWebSearch.checked);
+  }
+  syncWebSearchDrawer();
+  const persistWebSearchSettings = () => {
+    try {
+      localStorage.setItem(
+        WEB_SEARCH_KEY,
+        JSON.stringify({
+          enabled: Boolean(chkWebSearch?.checked),
+          provider: $("web-search-provider")?.value || "serper",
+          apiKey: $("web-search-key")?.value.trim() || ""
+        })
+      );
+    } catch (_) {}
+  };
+  chkWebSearch?.addEventListener("change", () => {
+    syncWebSearchDrawer();
+    persistWebSearchSettings();
+  });
+  ["web-search-provider", "web-search-key"].forEach((id) => {
+    $(id)?.addEventListener("input", persistWebSearchSettings);
+    $(id)?.addEventListener("change", persistWebSearchSettings);
+  });
+
   let corpus = [];
   let history = [];
   try { corpus = JSON.parse(localStorage.getItem(CORPUS_KEY) || "[]"); } catch (_) {}
@@ -2648,6 +2841,11 @@ Respond ONLY with valid JSON:
     const useLemmatize = $("chk-lemmatize") ? $("chk-lemmatize").checked : true;
     const useOnline = $("chk-online").checked;
     const useNeural = $("chk-neural-embed") ? $("chk-neural-embed").checked : true;
+    const webSearchConfig = {
+      enabled: $("chk-web-search") ? $("chk-web-search").checked : false,
+      provider: $("web-search-provider")?.value || "serper",
+      apiKey: $("web-search-key")?.value.trim() || ""
+    };
     const llmConfig = {
       enabled: $("chk-llm-judge") ? $("chk-llm-judge").checked : false,
       provider: $("llm-provider")?.value || "gemini",
@@ -2694,8 +2892,8 @@ Respond ONLY with valid JSON:
 
       let onlineWorksCount = 0;
       let dbSummary = {};
-      if (useOnline) {
-        const { works, byDb } = await stage3QueryOnlineCorpus(parsed.sentences, signal, setStep);
+      if (useOnline || (webSearchConfig.enabled && webSearchConfig.apiKey)) {
+        const { works, byDb } = await stage3QueryOnlineCorpus(parsed.sentences, webSearchConfig, signal, setStep, raw);
         onlineWorksCount = works.length;
         dbSummary = byDb;
 
@@ -2855,7 +3053,7 @@ Respond ONLY with valid JSON:
     const embTag = r.neuralUsed ? "384-d MiniLM-L6 Embeddings" : "Hybrid Vector Embeddings";
     $("coverage-banner").innerHTML = `
       <span>
-        <strong>8-Stage Pipeline Complete (v5.0 · ${esc(embTag)}):</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
+        <strong>8-Stage Pipeline Complete (v5.2 · ${esc(embTag)}):</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
         (<strong>${r.parsed.bodyWords.toLocaleString()}</strong> words) against
         <strong>${r.totalCandidates.toLocaleString()}</strong> candidate passages
         (${r.onlineWorksCount} online works${dbText ? " — " + esc(dbText) : ""}, ${corpus.length} local reference docs)${onlineZeroWarning}
