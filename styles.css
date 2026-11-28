@@ -934,101 +934,13 @@ body {
   color: var(--ink-muted);
 }
 
-/* 8-Stage Pipeline Strip & Optional LLM Judge Drawer (v5.0) */
-.pipeline-strip {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0.55rem;
-  margin-bottom: 1rem;
-}
-
-.pipe-step {
-  background: var(--bg-surface);
-  border: 1px solid var(--line-subtle);
-  border-radius: var(--radius-sm);
-  padding: 0.5rem 0.68rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.16rem;
-}
-
-.pipe-step.pipe-skipped {
-  opacity: 0.68;
-  border-style: dashed;
-}
-
-.pipe-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.35rem;
-  font-size: 0.72rem;
-  font-weight: 700;
-  color: var(--ink-primary);
-}
-
-.pipe-num {
-  font-family: var(--font-mono);
-  font-size: 0.67rem;
-  font-weight: 700;
-  background: var(--accent-tint);
-  color: var(--accent-primary);
-  padding: 0.05rem 0.35rem;
-  border-radius: 4px;
-}
-
-.pipe-detail {
-  font-size: 0.71rem;
-  color: var(--ink-muted);
-  line-height: 1.35;
-}
-
-.llm-drawer {
-  display: none;
-  flex-direction: column;
-  gap: 0.45rem;
-  background: var(--bg-subtle);
-  border: 1px solid var(--line-subtle);
-  border-radius: var(--radius-sm);
-  padding: 0.6rem 0.68rem;
-}
-
-.llm-drawer.open {
-  display: flex;
-}
-
-.norm-preview {
-  font-family: var(--font-mono);
-  font-size: 0.73rem;
-  background: var(--bg-subtle);
-  color: var(--ink-secondary);
-  border: 1px solid var(--line-subtle);
-  border-radius: var(--radius-sm);
-  padding: 0.42rem 0.58rem;
-  margin-top: 0.3rem;
-  line-height: 1.45;
-  word-break: break-word;
-}
-
-.llm-verdict-box {
-  margin-top: 0.48rem;
-  padding: 0.45rem 0.62rem;
-  border-radius: var(--radius-sm);
-  background: var(--accent-tint);
-  border-left: 3px solid var(--accent-primary);
-  font-size: 0.76rem;
-  color: var(--ink-primary);
-  line-height: 1.45;
-}
-
 @media (max-width: 1024px) {
   .composer-grid,
   .split-workbench,
   .two-col-grid {
     grid-template-columns: 1fr;
   }
-  .kpi-grid,
-  .pipeline-strip {
+  .kpi-grid {
     grid-template-columns: repeat(2, 1fr);
   }
   .inspector-rail {
@@ -1037,8 +949,7 @@ body {
 }
 
 @media (max-width: 580px) {
-  .kpi-grid,
-  .pipeline-strip {
+  .kpi-grid {
     grid-template-columns: 1fr;
   }
   .masthead-inner,
@@ -1068,8 +979,7 @@ body {
   }
   .surface-card,
   .manuscript-sheet,
-  .kpi-card,
-  .pipe-step {
+  .kpi-card {
     box-shadow: none !important;
     border: 1px solid #cbd5e1 !important;
   }
