@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&amp;family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,600;1,6..72,400&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=5.0" />
+  <link rel="stylesheet" href="./styles.css?v=5.2" />
   <!-- Mozilla PDF.js for client-side multi-page PDF text extraction -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
 </head>
@@ -104,8 +104,27 @@
 
             <label class="chk-label" for="chk-online">
               <input id="chk-online" type="checkbox" checked />
-              <span><strong>Step 3:</strong> Search web corpus (<strong>PubMed</strong>, <strong>PMC Full-Text</strong>, <strong>Europe PMC</strong>, <strong>CrossRef</strong>, <strong>Wikipedia</strong>) + Local DB</span>
+              <span><strong>Step 3:</strong> Search scholarly corpus (<strong>PubMed</strong>, <strong>PMC/EPMC Full-Text XML</strong>, <strong>bioRxiv</strong>, <strong>CrossRef</strong>, <strong>Wikipedia</strong>) + Local DB</span>
             </label>
+
+            <label class="chk-label" for="chk-web-search">
+              <input id="chk-web-search" type="checkbox" />
+              <span><strong>Step 3b (Deep Web / PDFs):</strong> Search Google / Web PDFs (ScienceDirect, ResearchGate, Springer, Theses)</span>
+            </label>
+
+            <div id="web-search-drawer" class="llm-drawer" aria-label="Deep Web and PDF search settings">
+              <div>
+                <label for="web-search-provider" class="field-label">Web Search Engine API</label>
+                <select id="web-search-provider" class="select-input" style="padding: 0.36rem 0.5rem; font-size: 0.78rem;">
+                  <option value="serper">Google Search via Serper.dev (2,500 free queries)</option>
+                  <option value="tavily">Tavily Full-Text Web Search (1,000 free/mo)</option>
+                </select>
+              </div>
+              <div>
+                <label for="web-search-key" class="field-label">Search API Key (Saved in Browser)</label>
+                <input id="web-search-key" type="password" autocomplete="off" class="text-input" style="padding: 0.36rem 0.5rem; font-size: 0.78rem;" placeholder="Paste free serper.dev or tavily.com key" />
+              </div>
+            </div>
 
             <label class="chk-label" for="chk-neural-embed">
               <input id="chk-neural-embed" type="checkbox" checked />
@@ -357,6 +376,6 @@
     VeriScient 8-Stage Plagiarism &amp; Semantic Similarity Pipeline &middot; Exact String Similarity + 384-d MiniLM Neural Embeddings + Optional LLM Judgment &middot; Live PubMed, PMC, Europe PMC, CrossRef &amp; Wikipedia.
   </footer>
 
-  <script src="./app.js?v=5.0" defer></script>
+  <script src="./app.js?v=5.2" defer></script>
 </body>
 </html>
