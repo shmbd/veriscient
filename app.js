@@ -1371,10 +1371,10 @@
       const provider = webSearchConfig.provider || "serper";
       const apiKey = webSearchConfig.apiKey;
 
-      // Build broad sentence-level probes covering up to 16 sentences across all paragraphs
+      // Build sentence-level probes covering up to 28 sentences across all paragraphs
       const wsProbes = sentences
         .filter((s) => s.wordCount >= 7 && !s.boilerplate)
-        .slice(0, 16)
+        .slice(0, 28)
         .map((s) => {
           const clean = stripInlineCitations(s.text).replace(/[^\w\s-]/g, " ").replace(/\s+/g, " ").trim();
           const words = clean.split(" ");
@@ -1439,7 +1439,7 @@
                     title: item.title || item.link || "Web Result",
                     authors: "",
                     url: item.link || "",
-                    text: `${item.title || ""}. ${snippet}`
+                    text: snippet
                   });
                 }
               }
@@ -1863,9 +1863,7 @@
     if (
       (coverage >= 0.85 && exactRatio >= 0.76) ||
       ((cand.db === "Google Web / PDF" || cand.db === "Tavily Web / PDF") &&
-        totEx >= 7 &&
-        exactRatio >= 0.85 &&
-        totEx / Math.max(st.length, 1) >= 0.65)
+        ((totEx >= 8 && exactRatio >= 0.84) || (totEx >= 6 && exactRatio >= 0.88 && totEx / Math.max(st.length, 1) >= 0.6)))
     ) {
       tot = qt.length;
       coverage = 1.0;
