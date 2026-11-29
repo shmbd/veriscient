@@ -1,10 +1,12 @@
 {
   "name": "veriscient",
+  "main": "worker.js",
   "compatibility_date": "2025-01-01",
   "observability": {
     "enabled": true
   },
   "assets": {
-    "directory": "."
+    "directory": ".",
+    "binding": "ASSETS"
   }
 }
