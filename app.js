@@ -1,8 +1,8 @@
 /* ==========================================================================
-   VeriScient — Order-Independent Paragraph & Sentence Plagiarism Engine (v4.4)
-   - Independent Per-Paragraph Retrieval & Candidate Scoring (Order-Invariant)
+   VeriScient — Open-Access Full-Text & Order-Independent Engine (v4.5)
+   - Full-Text OA Discovery & Hydration (OpenAlex fulltext.search, PMC/BioC, Europe PMC XML, OA PDF/HTML Worker, Serper)
+   - Independent Per-Paragraph Retrieval & Document-Level TF-IDF Scoring (Order-Invariant)
    - Granular Sentence, Sub-Clause & Sliding-Window Segmentation (Zero Truncation)
-   - Hybrid Lexical + TF-IDF Concept/Subword Cosine Semantic Similarity
    - Distinct Tier Reporting: Exact / Verbatim vs. Paraphrased / Semantic
    ========================================================================== */
 
@@ -879,11 +879,14 @@
     const pool = new Array(expandedPool.length);
     const bigramInverted = new Map();
     const conceptInverted = new Map();
-    const conceptDocFreq = new Map();
+    const distinctSourceDocs = new Set();
+    const conceptDocSeen = new Map();
 
     for (let idx = 0; idx < expandedPool.length; idx++) {
       const c = prepareCandidate(expandedPool[idx]);
       pool[idx] = c;
+      const docKey = `${c.db}::${c.title}`;
+      if (!c.isWindow) distinctSourceDocs.add(docKey);
 
       for (const k of c.bg.keys()) {
         let list = bigramInverted.get(k);
@@ -903,15 +906,21 @@
         }
         list.push(idx);
         if (!c.isWindow) {
-          conceptDocFreq.set(cid, (conceptDocFreq.get(cid) || 0) + 1);
+          let docSet = conceptDocSeen.get(cid);
+          if (!docSet) {
+            docSet = new Set();
+            conceptDocSeen.set(cid, docSet);
+          }
+          docSet.add(docKey);
         }
       }
     }
 
-    const baseDocs = Math.max(rawPool.length, 12);
+    // Document-level IDF: prevents a 400-sentence full-text article from diluting its own topic concepts or exploding defaultIdf!
+    const baseDocs = Math.max(distinctSourceDocs.size, 10);
     const idfMap = new Map();
-    for (const [cid, df] of conceptDocFreq.entries()) {
-      idfMap.set(cid, 1.0 + Math.log((baseDocs + 1) / (df + 1)));
+    for (const [cid, docSet] of conceptDocSeen.entries()) {
+      idfMap.set(cid, 1.0 + Math.log((baseDocs + 1) / (docSet.size + 1)));
     }
 
     // Precompute L2-normalized TF-IDF concept vector norm for each candidate
@@ -1250,9 +1259,20 @@
       }
     }
 
-    // 2. Extract THIS sentence's own domain anchors (never mixed with adjacent sentences!)
-    const hardAnchors = [];
-    const domainTerms = [];
+    // 2. Rank ALL candidate terms across the entire sentence by scientific specificity
+    // (fixes front-of-sentence generic words crowding out late-sentence taxa, enzymes, reagents & tools!)
+    const GENERIC_FRAMING = new Set([
+      "comparative","genomic","extraction","performed","followed","cultures","isolates","strains",
+      "clustering","harbor","unique","absent","instruments","software","libraries","considered",
+      "processed","consumed","people","referred","naturally","maintaining","overall","growing",
+      "interest","abundance","sufficient","quantities","characteristics","ability","thrive",
+      "production","compounds","capabilities","classified","species","identified","reported",
+      "raising","concerns","susceptible","individuals","important","generally","appropriate",
+      "reports","demonstrated","decreased","amount","recommends","exponentialphase","plantderived",
+      "plantassociated","wholegenome","denovo"
+    ]);
+
+    const scoredTerms = [];
     const seen = new Set();
 
     for (let i = 0; i < words.length; i++) {
@@ -1260,32 +1280,38 @@
       const low = w.toLowerCase();
       const cleanW = low.replace(/-/g, "");
       if (STOP.has(low) || PARAPHRASE_VOLATILE.has(low) || PARAPHRASE_VOLATILE.has(cleanW)) continue;
-      if (cleanW.length < 4 && !/[A-Z]{2,}/.test(w)) continue;
+      if (cleanW.length < 4 && !/[A-Z]{2,}/.test(w) && !/[A-Za-z]\d/.test(w)) continue;
       if (/^\d+$/.test(cleanW)) continue;
       if (seen.has(cleanW)) continue;
       seen.add(cleanW);
 
-      if ((i > 0 && /^[A-Z]/.test(w)) || (/-/.test(w) && !/induced|based|related|mediated/i.test(w))) {
-        hardAnchors.push(w.replace(/-(?:induced|based|mediated)$/i, ""));
-      } else {
-        domainTerms.push(w);
+      const stripped = w.replace(/-(?:induced|based|mediated|derived|associated|related)$/i, "");
+      let sc = Math.min(cleanW.length, 14) * 0.28;
+
+      if (i > 0 && /^[A-Z]/.test(w)) sc += 6.0; // Mid-sentence taxon / tool / proper noun (Weissella, Illumina, NovaSeq, SPAdes, ATCC)
+      if (/[A-Z]{2,}/.test(w) || (/[A-Za-z]/.test(w) && /\d/.test(w))) sc += 4.5; // Acronym or gene/strain token (DNA, SPAdes, Cas9, adeABC)
+      if (/-/.test(stripped) && !GENERIC_FRAMING.has(cleanW)) sc += 3.2; // Specific biochemical compound (phenol-chloroform, pan-genome)
+      if (/(?:ase|mycin|xylan|sacchar|cibaria|confusa|baumannii|monas|coccus|bacill|bacter|phage|operon|plasmid|biotic|phyt|mutanolys)/i.test(cleanW)) {
+        sc += 4.0;
       }
+      if (GENERIC_FRAMING.has(cleanW)) sc -= 3.8;
+
+      scoredTerms.push({ word: stripped, score: sc, pos: i });
     }
 
-    // Keep natural reading order of hard anchors + domain terms (avoids promoting long generic words over compact taxa/terms like pangenome or confusa)
-    const orderedAnchors = [...hardAnchors.slice(0, 2), ...domainTerms].slice(0, 4);
-    if (orderedAnchors.length < 2 && words.length < 8) return null;
+    scoredTerms.sort((a, b) => b.score - a.score || a.pos - b.pos);
+    const topAnchors = scoredTerms.slice(0, 5).map((t) => t.word);
+    if (topAnchors.length < 2 && words.length < 8) return null;
 
     const anchorQuery =
-      orderedAnchors.length >= 2
-        ? orderedAnchors.join(" ")
-        : words.filter((w) => !STOP.has(w.toLowerCase())).slice(0, 4).join(" ");
+      topAnchors.length >= 2
+        ? topAnchors.join(" ")
+        : words.filter((w) => !STOP.has(w.toLowerCase())).slice(0, 5).join(" ");
 
-    const naturalWikiTerms = orderedAnchors.slice(0, 3);
+    const naturalWikiTerms = topAnchors.slice(0, 3);
 
     const specificity =
-      hardAnchors.length * 2.4 +
-      domainTerms.filter((w) => w.length >= 6).length * 1.3 +
+      scoredTerms.slice(0, 5).reduce((acc, t) => acc + Math.max(0.5, t.score), 0) +
       Math.min(words.length, 22) * 0.1;
 
     return {
@@ -1327,16 +1353,117 @@
 
     return {
       openAlexProbes: selected,
+      openAlexFulltextProbes: selected.slice(0, Math.min(selected.length, Math.max(6, Math.ceil(effectiveMax * 0.7)))),
       epmcProbes: selected,
       crossrefProbes: selected.slice(0, Math.min(selected.length, Math.max(6, Math.ceil(effectiveMax * 0.6)))),
       wikiProbes: selected.slice(0, Math.min(selected.length, Math.max(4, Math.ceil(effectiveMax * 0.4)))),
       pubmedProbes: selected,
-      pmcPhraseProbes: selected.slice(0, Math.min(selected.length, Math.max(3, Math.ceil(effectiveMax * 0.35))))
+      pmcProbes: selected.slice(0, Math.min(selected.length, Math.max(6, Math.ceil(effectiveMax * 0.65)))),
+      serperProbes: selected.slice(0, Math.min(selected.length, Math.max(6, Math.ceil(effectiveMax * 0.6))))
     };
   }
 
   function stripHtml(s) {
     return String(s ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  }
+
+  // Strip trailing References / Bibliography / Acknowledgments from full-text OA articles & PDFs so bibliography lines never trigger false matches
+  function stripTrailingReferencesFromText(rawText) {
+    const lines = String(rawText || "").split(/\n+/);
+    const kept = [];
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i].trim();
+      if (!ln) continue;
+      if (
+        kept.length >= 5 &&
+        /^(?:\d+\.?\s*)?(?:references|bibliography|literature\s+cited|works\s+cited|supplementary\s+materials?)\s*$/i.test(ln)
+      ) {
+        break;
+      }
+      kept.push(ln);
+    }
+    return kept.join("\n");
+  }
+
+  // Extract clean body paragraphs from JATS / PMC / Europe PMC XML while skipping <ref-list>, <back>, <table-wrap> & empty publisher stubs
+  function extractJatsBodyParagraphsClient(xmlStr) {
+    if (!xmlStr || /does not allow downloading of the full text in XML form/i.test(xmlStr)) {
+      return [];
+    }
+    const bodyMatch = xmlStr.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+    let target = bodyMatch ? bodyMatch[1] : xmlStr;
+    target = target
+      .replace(/<ref-list\b[^>]*>[\s\S]*?<\/ref-list>/gi, " ")
+      .replace(/<back\b[^>]*>[\s\S]*?<\/back>/gi, " ")
+      .replace(/<fn-group\b[^>]*>[\s\S]*?<\/fn-group>/gi, " ")
+      .replace(/<ack\b[^>]*>[\s\S]*?<\/ack>/gi, " ")
+      .replace(/<table-wrap\b[^>]*>[\s\S]*?<\/table-wrap>/gi, " ")
+      .replace(/<xref\b[^>]*>[\s\S]*?<\/xref>/gi, " ");
+
+    const paras = [];
+    const pRe = /<p\b[^>]*>([\s\S]*?)<\/p>/gi;
+    let m;
+    while ((m = pRe.exec(target)) !== null) {
+      const txt = stripHtml(m[1]);
+      if (countWordsFast(txt) >= 7) {
+        paras.push(txt);
+        if (paras.length >= 600) break;
+      }
+    }
+    return paras;
+  }
+
+  function extractBioCParagraphsClient(biocData) {
+    const wrappers = Array.isArray(biocData) ? biocData : biocData?.documents ? [biocData] : [];
+    const skipSec = new Set(["REF", "ACK_FUND", "COMP_INT", "AUTH_CONT", "SUPPL", "ABBR"]);
+    const paras = [];
+    for (const w of wrappers) {
+      for (const doc of w?.documents || []) {
+        for (const psg of doc?.passages || []) {
+          const sec = String(psg?.infons?.section_type || "").toUpperCase();
+          const typ = String(psg?.infons?.type || "").toLowerCase();
+          if (skipSec.has(sec) || typ.includes("ref") || typ.includes("footnote")) continue;
+          const txt = String(psg?.text || "").replace(/\s+/g, " ").trim();
+          if (countWordsFast(txt) >= 7) {
+            paras.push(txt);
+            if (paras.length >= 600) return paras;
+          }
+        }
+      }
+    }
+    return paras;
+  }
+
+  async function extractOnlineOaPdf(arrayBuffer) {
+    try {
+      if (!arrayBuffer || typeof window === "undefined" || !window.pdfjsLib) return "";
+      await ensurePdfWorker();
+      const loadingTask = window.pdfjsLib.getDocument({
+        data: new Uint8Array(arrayBuffer),
+        disableFontFace: true,
+        useSystemFonts: true,
+        isEvalSupported: false,
+        stopAtErrors: false
+      });
+      const pdf = await loadingTask.promise;
+      const maxPages = Math.min(pdf.numPages, 28);
+      const pages = [];
+      try {
+        for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+          const page = await pdf.getPage(pageNum);
+          const content = await page.getTextContent({ normalizeWhitespace: true });
+          const chunks = (content.items || []).slice(0, 4500).map((it) => it.str || "");
+          const pageTxt = chunks.join(" ").replace(/\s+/g, " ").trim();
+          if (pageTxt) pages.push(pageTxt);
+          page.cleanup();
+        }
+      } finally {
+        try { await pdf.destroy(); } catch (_) {}
+      }
+      return stripTrailingReferencesFromText(pages.join("\n"));
+    } catch (_) {
+      return "";
+    }
   }
 
   // Reconstruct plain-text abstract from OpenAlex's inverted index ({ "word": [pos1, pos2], ... })
@@ -1366,7 +1493,7 @@
     return stripHtml(words.filter(Boolean).join(" "));
   }
 
-  async function fetchBounded(url, userSignal, timeoutMs = 12000) {
+  async function fetchBounded(url, userSignal, timeoutMs = 12000, fetchInit = null) {
     const ctrl = new AbortController();
     const onUserAbort = () => ctrl.abort();
     if (userSignal) {
@@ -1375,7 +1502,7 @@
     }
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      return await fetch(url, { signal: ctrl.signal });
+      return await fetch(url, fetchInit ? { ...fetchInit, signal: ctrl.signal } : { signal: ctrl.signal });
     } finally {
       clearTimeout(timer);
       if (userSignal) userSignal.removeEventListener("abort", onUserAbort);
@@ -1420,19 +1547,27 @@
       });
   }
 
-  function createSharedOnlineSession(signal, openAlexKey = "") {
+  function createSharedOnlineSession(signal, openAlexKey = "", serperKey = "") {
     const queues = {
       openalex: createRateQueue(2, 210),
-      epmc: createRateQueue(3, 120),
-      crossref: createRateQueue(2, 520),
-      ncbi: createRateQueue(1, 360),
-      wiki: createRateQueue(3, 100)
+      epmc: createRateQueue(3, 110),
+      crossref: createRateQueue(2, 500),
+      ncbi: createRateQueue(1, 350),
+      wiki: createRateQueue(3, 100),
+      serper: createRateQueue(3, 120),
+      worker: createRateQueue(3, 80)
     };
 
     const jsonMemo = new Map();
     const textMemo = new Map();
+    const serperMemo = new Map();
+    const workerMemo = new Map();
+
     let openAlexDailyExhausted = false;
     let openAlexNote = "";
+    let serperExhausted = false;
+    let serperNote = "";
+    let workerUnavailable = false;
 
     const fetchResilient = async (hostKey, url, timeoutMs, asText = false, maxRetries = 2) => {
       const memo = asText ? textMemo : jsonMemo;
@@ -1460,7 +1595,6 @@
                     : `OpenAlex HTTP ${res.status}`;
                 return null;
               }
-              // Transient per-second rate limit -> backoff and retry so later paragraphs succeed!
               if (attempt < maxRetries) {
                 await sleep(1150 * (attempt + 1));
                 continue;
@@ -1473,7 +1607,7 @@
               continue;
             }
             return null;
-          } catch (err) {
+          } catch (_) {
             if (signal?.aborted) throw new Error("Scan cancelled.");
             if (attempt < maxRetries && hostKey === "ncbi") {
               await sleep(900 * (attempt + 1));
@@ -1489,63 +1623,280 @@
       return p;
     };
 
+    const postSerperJson = async (endpoint, payload, timeoutMs = 9500) => {
+      if (!serperKey || serperExhausted) return null;
+      const mKey = `${endpoint}::${JSON.stringify(payload)}`;
+      if (serperMemo.has(mKey)) return serperMemo.get(mKey);
+
+      const p = (async () => {
+        for (let attempt = 0; attempt <= 1; attempt++) {
+          if (signal?.aborted) throw new Error("Scan cancelled.");
+          if (serperExhausted) return null;
+          try {
+            const res = await queues.serper(() =>
+              fetchBounded(`https://google.serper.dev/${endpoint}`, signal, timeoutMs, {
+                method: "POST",
+                headers: {
+                  "X-API-KEY": serperKey,
+                  "Content-Type": "application/json"
+                },
+                body: JSON.stringify(payload)
+              })
+            );
+            if (res.ok) return await res.json();
+            if (res.status === 401 || res.status === 403) {
+              serperExhausted = true;
+              serperNote = `Serper API HTTP ${res.status} (check Serper key or quota)`;
+              return null;
+            }
+            if (res.status === 429 && attempt === 0) {
+              await sleep(900);
+              continue;
+            }
+            return null;
+          } catch (_) {
+            if (signal?.aborted) throw new Error("Scan cancelled.");
+            return null;
+          }
+        }
+        return null;
+      })();
+
+      serperMemo.set(mKey, p);
+      return p;
+    };
+
+    const hydrateViaWorker = async (payload, timeoutMs = 13500) => {
+      if (workerUnavailable) return null;
+      const mKey = JSON.stringify({
+        pmcid: payload.pmcid || "",
+        doi: payload.doi || "",
+        arxivId: payload.arxivId || "",
+        allowPdf: Boolean(payload.allowPdf),
+        urls: [...(payload.urls || [])].sort()
+      });
+      if (workerMemo.has(mKey)) return workerMemo.get(mKey);
+
+      const p = (async () => {
+        if (signal?.aborted) throw new Error("Scan cancelled.");
+        try {
+          const res = await queues.worker(() =>
+            fetchBounded("./api/oa-fulltext", signal, timeoutMs, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload)
+            })
+          );
+          if (res.status === 404 || res.status === 405) {
+            workerUnavailable = true;
+            return null;
+          }
+          if (!res.ok) return null;
+          const ctype = (res.headers.get("content-type") || "").toLowerCase();
+          if (ctype.includes("application/pdf")) {
+            const buf = await res.arrayBuffer();
+            return {
+              ok: true,
+              kind: "pdf",
+              sourceUrl: res.headers.get("x-oa-source") || "",
+              arrayBuffer: buf
+            };
+          }
+          return await res.json();
+        } catch (_) {
+          if (signal?.aborted) throw new Error("Scan cancelled.");
+          return null;
+        }
+      })();
+
+      workerMemo.set(mKey, p);
+      return p;
+    };
+
     return {
       openAlexKey,
-      getOpenAlexNote: () => openAlexNote,
+      serperKey,
+      getOpenAlexNote: () => [openAlexNote, serperNote].filter(Boolean).join(" · "),
       fetchJson: (hostKey, url, timeoutMs = 10000) => fetchResilient(hostKey, url, timeoutMs, false, 2),
-      fetchText: (hostKey, url, timeoutMs = 13000) => fetchResilient(hostKey, url, timeoutMs, true, 2)
+      fetchText: (hostKey, url, timeoutMs = 13000) => fetchResilient(hostKey, url, timeoutMs, true, 2),
+      postSerperJson,
+      hydrateViaWorker
     };
   }
 
-  // Retrieve online candidate works strictly for ONE paragraph independently (paragraph-local PMIDs, PMCIDs & Wiki titles)
+  function extractIdentifiersFromUrlOrText(url, snippet = "") {
+    const u = String(url || "");
+    const combined = `${u} ${snippet}`;
+    let doi = "";
+    let pmcid = "";
+    let arxivId = "";
+
+    const doiMatch = combined.match(/\b(10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+)\b/);
+    if (doiMatch) doi = doiMatch[1].replace(/[.,;)\]]+$/, "");
+
+    const pmcMatch = combined.match(/\bPMC(\d{5,10})\b/i);
+    if (pmcMatch) pmcid = pmcMatch[1];
+
+    const arxMatch = u.match(/arxiv\.org\/(?:abs|pdf|html)\/(\d{4}\.\d{4,5}(?:v\d+)?)/i);
+    if (arxMatch) arxivId = arxMatch[1];
+
+    return { doi, pmcid, arxivId };
+  }
+
+  // Retrieve online candidate works & Open-Access full texts strictly for ONE paragraph independently
   async function retrieveParagraphOnlineWorks(paraSentences, session, maxProbesPerPara = 10) {
     const plan = buildParagraphSearchPlan(paraSentences, maxProbesPerPara);
     const paraWorks = [];
-    const paraPmcIds = new Set();
+    const pmcHitScores = new Map(); // cleanPmc -> deterministic hit score
     const paraPmids = new Set();
     const paraWikiTitles = new Set();
+    const oaCandidateMap = new Map(); // canonicalKey -> { key, title, authors, url, doi, pmcid, arxivId, urls: Set, hitCount, matchedViaFulltextSearch }
     const oaKeySuffix = session.openAlexKey ? `&api_key=${encodeURIComponent(session.openAlexKey)}` : "";
 
+    const bumpPmc = (rawPmc, weight = 1) => {
+      const clean = String(rawPmc || "").replace(/^.*PMC/i, "").replace(/[^0-9]/g, "");
+      if (!clean) return "";
+      pmcHitScores.set(clean, (pmcHitScores.get(clean) || 0) + weight);
+      return clean;
+    };
+
+    const registerOaCandidate = (info) => {
+      const key = (info.doi || info.pmcid || info.url || info.title || "").toLowerCase().trim();
+      if (!key) return;
+      if (!oaCandidateMap.has(key)) {
+        oaCandidateMap.set(key, {
+          key,
+          title: info.title || "Open-Access Scholarly Article",
+          authors: info.authors || "",
+          url: info.url || "",
+          doi: info.doi || "",
+          pmcid: info.pmcid || "",
+          arxivId: info.arxivId || "",
+          urls: new Set(),
+          hitCount: 0,
+          matchedViaFulltextSearch: false
+        });
+      }
+      const entry = oaCandidateMap.get(key);
+      entry.hitCount += info.weight || 1;
+      if (info.matchedViaFulltextSearch) entry.matchedViaFulltextSearch = true;
+      if (!entry.pmcid && info.pmcid) entry.pmcid = info.pmcid;
+      if (!entry.doi && info.doi) entry.doi = info.doi;
+      if (!entry.arxivId && info.arxivId) entry.arxivId = info.arxivId;
+      if (info.title && entry.title === "Open-Access Scholarly Article") entry.title = info.title;
+      if (info.authors && !entry.authors) entry.authors = info.authors;
+      if (info.url && !entry.url) entry.url = info.url;
+      for (const u of info.urls || []) {
+        if (u && /^https?:\/\//i.test(u)) entry.urls.add(u);
+      }
+    };
+
+    const ingestOpenAlexItem = (it, isFulltextHit) => {
+      const title = stripHtml(it.title || it.display_name || "");
+      const abs = reconstructOpenAlexAbstract(it.abstract_inverted_index);
+      const cleanPmc = it.ids?.pmcid ? bumpPmc(it.ids.pmcid, isFulltextHit ? 4 : 2) : "";
+      if (it.ids?.pmid) {
+        const cleanPmid = String(it.ids.pmid).replace(/[^0-9]/g, "");
+        if (cleanPmid) paraPmids.add(cleanPmid);
+      }
+
+      const authors = (it.authorships || [])
+        .slice(0, 4)
+        .map((a) => a?.author?.display_name || "")
+        .filter(Boolean)
+        .join(", ");
+      const rawDoi = String(it.doi || "").replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "").trim();
+      const primaryUrl = it.doi || it.open_access?.oa_url || it.best_oa_location?.landing_page_url || it.id || "";
+
+      if (title || abs) {
+        paraWorks.push({
+          db: "OpenAlex",
+          title: title || "OpenAlex Scholarly Record",
+          authors,
+          url: primaryUrl,
+          text: `${title}. ${abs}`
+        });
+      }
+
+      // Collect all Open-Access mirror URLs (repository copies first so ScienceDirect/publisher bot gates are bypassed via green OA mirrors!)
+      const repoUrls = [];
+      const pubUrls = [];
+      const addLoc = (loc) => {
+        if (!loc) return;
+        const isRepo = loc.source?.type === "repository" || /pmc|arxiv|biorxiv|medrxiv|zenodo|hal\.|figshare|osf\.io|europepmc/i.test(loc.landing_page_url || loc.pdf_url || "");
+        const bucket = isRepo ? repoUrls : pubUrls;
+        if (loc.landing_page_url) bucket.push(loc.landing_page_url);
+        if (loc.pdf_url) bucket.push(loc.pdf_url);
+      };
+      addLoc(it.best_oa_location);
+      for (const loc of it.locations || []) {
+        if (loc?.is_oa || loc?.pdf_url) addLoc(loc);
+      }
+      if (it.open_access?.oa_url) repoUrls.push(it.open_access.oa_url);
+
+      // OpenAlex Content API direct OA PDF when user supplies an OpenAlex API key and OpenAlex hosts the PDF!
+      const workShortId = String(it.id || "").replace(/^https?:\/\/openalex\.org\//i, "").trim();
+      if (session.openAlexKey && workShortId && it.has_content?.pdf) {
+        repoUrls.unshift(`https://content.openalex.org/works/${workShortId}.pdf?api_key=${encodeURIComponent(session.openAlexKey)}`);
+      }
+
+      const allOaUrls = [...repoUrls, ...pubUrls];
+      const { arxivId } = extractIdentifiersFromUrlOrText(allOaUrls.join(" "), rawDoi);
+
+      if (isFulltextHit || it.open_access?.is_oa || cleanPmc || allOaUrls.length > 0) {
+        registerOaCandidate({
+          title,
+          authors,
+          url: primaryUrl,
+          doi: rawDoi,
+          pmcid: cleanPmc,
+          arxivId,
+          urls: allOaUrls,
+          weight: isFulltextHit ? 3 : 1,
+          matchedViaFulltextSearch: isFulltextHit
+        });
+      }
+    };
+
+    // 1A. OpenAlex Title + Abstract search
     const openAlexPromise = Promise.all(
       plan.openAlexProbes.map(async (p) => {
         const qStr = p.naturalQuery || p.anchorQuery;
         const d = await session.fetchJson(
           "openalex",
-          `https://api.openalex.org/works?search=${encodeURIComponent(qStr)}&per-page=5&select=id,doi,ids,title,authorships,abstract_inverted_index${oaKeySuffix}`,
+          `https://api.openalex.org/works?search=${encodeURIComponent(qStr)}&per-page=5&select=id,doi,ids,title,authorships,abstract_inverted_index,open_access,best_oa_location,locations,has_content${oaKeySuffix}`,
           9500
         );
-        for (const it of d?.results || []) {
-          const title = stripHtml(it.title || "");
-          const abs = reconstructOpenAlexAbstract(it.abstract_inverted_index);
-          if (it.ids?.pmcid) {
-            const cleanPmc = String(it.ids.pmcid).replace(/^.*PMC/i, "").replace(/[^0-9]/g, "");
-            if (cleanPmc) paraPmcIds.add(cleanPmc);
-          }
-          if (it.ids?.pmid) {
-            const cleanPmid = String(it.ids.pmid).replace(/[^0-9]/g, "");
-            if (cleanPmid) paraPmids.add(cleanPmid);
-          }
-          if (title || abs) {
-            const authors = (it.authorships || [])
-              .slice(0, 4)
-              .map((a) => a?.author?.display_name || "")
-              .filter(Boolean)
-              .join(", ");
-            const url = it.doi || it.id || "";
-            paraWorks.push({
-              db: "OpenAlex",
-              title: title || "OpenAlex Scholarly Record",
-              authors,
-              url,
-              text: `${title}. ${abs}`
-            });
-          }
+        for (const it of d?.results || []) ingestOpenAlexItem(it, false);
+      })
+    );
+
+    // 1B. OpenAlex Full-Text Body Index search (60M+ Open-Access full-text articles across Elsevier OA, MDPI, Frontiers, Springer, PMC, arXiv!)
+    const openAlexFulltextPromise = Promise.all(
+      plan.openAlexFulltextProbes.map(async (p) => {
+        const ftTerms = p.anchorQuery.replace(/[,:;()"']/g, " ").replace(/\s+/g, " ").trim();
+        if (!ftTerms) return;
+        const d = await session.fetchJson(
+          "openalex",
+          `https://api.openalex.org/works?filter=${encodeURIComponent("fulltext.search:" + ftTerms)}&per-page=4&select=id,doi,ids,title,authorships,abstract_inverted_index,open_access,best_oa_location,locations,has_content${oaKeySuffix}`,
+          9500
+        );
+        const hits = d?.results || [];
+        for (const it of hits) ingestOpenAlexItem(it, true);
+        if (hits.length === 0 && p.phrase && p.phrase.split(/\s+/).length >= 5) {
+          const dPhrase = await session.fetchJson(
+            "openalex",
+            `https://api.openalex.org/works?filter=${encodeURIComponent('fulltext.search:"' + p.phrase.replace(/[,:;()"']/g, " ").trim() + '"')}&per-page=3&select=id,doi,ids,title,authorships,abstract_inverted_index,open_access,best_oa_location,locations,has_content${oaKeySuffix}`,
+            9500
+          );
+          for (const it of dPhrase?.results || []) ingestOpenAlexItem(it, true);
         }
       })
     );
 
+    // 2. Europe PMC Abstract + Open-Access Full-Text Body search
     const epmcPromise = Promise.all(
-      plan.epmcProbes.map(async (p) => {
+      plan.epmcProbes.map(async (p, idx) => {
         const d = await session.fetchJson(
           "epmc",
           `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(p.anchorQuery)}&resultType=core&pageSize=4&format=json`,
@@ -1555,15 +1906,16 @@
         for (const it of list) {
           const title = stripHtml(it.title);
           const abs = stripHtml(it.abstractText);
-          if (it.pmcid && (it.inEPMC === "Y" || it.inPMC === "Y")) {
-            paraPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
+          if (it.pmcid && (it.inEPMC === "Y" || it.inPMC === "Y" || it.isOpenAccess === "Y")) {
+            bumpPmc(it.pmcid, 2);
           }
           if (title || abs) {
             const url = it.doi ? `https://doi.org/${it.doi}` : it.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${it.pmid}/` : "";
             paraWorks.push({ db: "Europe PMC", title, authors: it.authorString || "", url, text: `${title}. ${abs}` });
           }
         }
-        if (list.length === 0 && p.phrase && p.phrase.split(/\s+/).length >= 5) {
+        // Always run exact phrase probe on top 5 probes (not just when list.length === 0!) because Europe PMC indexes full-text OA body!
+        if ((list.length === 0 || idx < 5) && p.phrase && p.phrase.split(/\s+/).length >= 5) {
           const d2 = await session.fetchJson(
             "epmc",
             `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent('"' + p.phrase + '"')}&resultType=core&pageSize=3&format=json`,
@@ -1572,7 +1924,7 @@
           for (const it of d2?.resultList?.result || []) {
             const title = stripHtml(it.title);
             const abs = stripHtml(it.abstractText);
-            if (it.pmcid) paraPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
+            if (it.pmcid) bumpPmc(it.pmcid, 4);
             if (title || abs) {
               const url = it.doi ? `https://doi.org/${it.doi}` : it.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${it.pmid}/` : "";
               paraWorks.push({ db: "Europe PMC", title, authors: it.authorString || "", url, text: `${title}. ${abs}` });
@@ -1582,11 +1934,12 @@
       })
     );
 
+    // 3. CrossRef search
     const crossrefPromise = Promise.all(
       plan.crossrefProbes.map(async (p) => {
         const d = await session.fetchJson(
           "crossref",
-          `https://api.crossref.org/works?query=${encodeURIComponent(p.naturalQuery)}&rows=4&select=DOI,title,abstract,author,URL`,
+          `https://api.crossref.org/works?query=${encodeURIComponent(p.naturalQuery)}&rows=4&select=DOI,title,abstract,author,URL,link`,
           10000
         );
         for (const it of d?.message?.items || []) {
@@ -1594,11 +1947,12 @@
           const abs = stripHtml(it.abstract);
           if (title) {
             const authors = (it.author || []).slice(0, 4).map((a) => a.family || "").filter(Boolean).join(", ");
+            const url = it.DOI ? `https://doi.org/${it.DOI}` : it.URL || "";
             paraWorks.push({
               db: "CrossRef",
               title,
               authors,
-              url: it.DOI ? `https://doi.org/${it.DOI}` : it.URL || "",
+              url,
               text: `${title}. ${abs}`
             });
           }
@@ -1606,6 +1960,7 @@
       })
     );
 
+    // 4. Wikipedia search
     const wikiPromise = Promise.all(
       plan.wikiProbes.map(async (p) => {
         const sd = await session.fetchJson(
@@ -1619,6 +1974,7 @@
       })
     );
 
+    // 5. PubMed search
     const pubmedSearchPromise = Promise.all(
       plan.pubmedProbes.map(async (p) => {
         const d = await session.fetchJson(
@@ -1639,28 +1995,113 @@
       })
     );
 
+    // 6. Dual NCBI PMC Full-Text Body search (quoted phrase for verbatim body + anchorQuery for paraphrased body!)
     const pmcSearchPromise = Promise.all(
-      plan.pmcPhraseProbes.map(async (p) => {
-        const qTerm = p.phrase ? `"${p.phrase}"` : p.anchorQuery;
-        const d = await session.fetchJson(
+      plan.pmcProbes.map(async (p) => {
+        if (p.phrase && p.phrase.split(/\s+/).length >= 5) {
+          const dPhrase = await session.fetchJson(
+            "ncbi",
+            `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pmc&sort=relevance&term=${encodeURIComponent('"' + p.phrase + '"')}&retmax=4&retmode=json`,
+            10000
+          );
+          (dPhrase?.esearchresult?.idlist || []).forEach((id) => bumpPmc(id, 4));
+        }
+        const dAnchor = await session.fetchJson(
           "ncbi",
-          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pmc&sort=relevance&term=${encodeURIComponent(qTerm)}&retmax=3&retmode=json`,
+          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pmc&sort=relevance&term=${encodeURIComponent(p.anchorQuery)}&retmax=4&retmode=json`,
           10000
         );
-        (d?.esearchresult?.idlist || []).forEach((id) => paraPmcIds.add(String(id).replace(/^PMC/i, "")));
+        (dAnchor?.esearchresult?.idlist || []).forEach((id) => bumpPmc(id, 2));
       })
     );
 
+    // 7. Optional Serper Google Search & Google Scholar (catches publisher body snippets + discovers DOIs/PMCIDs/PDFs!)
+    const serperPromise = session.serperKey
+      ? Promise.all(
+          plan.serperProbes.map(async (p) => {
+            const qExactOrNatural = p.phrase && p.phrase.split(/\s+/).length >= 6 ? `"${p.phrase}"` : p.naturalQuery;
+            const [webRes, schRes] = await Promise.all([
+              session.postSerperJson("search", { q: p.naturalQuery, num: 5 }),
+              session.postSerperJson("scholar", { q: qExactOrNatural, num: 5 })
+            ]);
+
+            for (const item of webRes?.organic || []) {
+              const title = stripHtml(item.title || "");
+              const snip = stripHtml(item.snippet || "");
+              const link = item.link || "";
+              if (title || snip) {
+                paraWorks.push({
+                  db: "Google Web (Serper)",
+                  title: title || link,
+                  authors: "",
+                  url: link,
+                  text: `${title}. ${snip}`
+                });
+              }
+              const ids = extractIdentifiersFromUrlOrText(link, snip);
+              if (ids.pmcid) bumpPmc(ids.pmcid, 4);
+              if (link) {
+                registerOaCandidate({
+                  title,
+                  authors: "",
+                  url: link,
+                  doi: ids.doi,
+                  pmcid: ids.pmcid,
+                  arxivId: ids.arxivId,
+                  urls: [link],
+                  weight: 2,
+                  matchedViaFulltextSearch: false
+                });
+              }
+            }
+
+            for (const item of schRes?.organic || []) {
+              const title = stripHtml(item.title || "");
+              const snip = stripHtml(item.snippet || "");
+              const link = item.link || "";
+              const pdfUrl = item.pdfUrl || "";
+              const pubInfo = stripHtml(item.publicationInfo || "");
+              if (title || snip) {
+                paraWorks.push({
+                  db: "Google Scholar (Serper)",
+                  title: title || link,
+                  authors: pubInfo,
+                  url: link || pdfUrl,
+                  text: `${title}. ${snip}`
+                });
+              }
+              const ids = extractIdentifiersFromUrlOrText(`${link} ${pdfUrl}`, snip);
+              if (ids.pmcid) bumpPmc(ids.pmcid, 4);
+              if (link || pdfUrl) {
+                registerOaCandidate({
+                  title,
+                  authors: pubInfo,
+                  url: link || pdfUrl,
+                  doi: ids.doi,
+                  pmcid: ids.pmcid,
+                  arxivId: ids.arxivId,
+                  urls: [pdfUrl, link].filter(Boolean),
+                  weight: 3,
+                  matchedViaFulltextSearch: false
+                });
+              }
+            }
+          })
+        )
+      : Promise.resolve();
+
     await Promise.all([
       openAlexPromise,
+      openAlexFulltextPromise,
       epmcPromise,
       crossrefPromise,
       wikiPromise,
       pubmedSearchPromise,
-      pmcSearchPromise
+      pmcSearchPromise,
+      serperPromise
     ]);
 
-    // Hydrate paragraph-local Wikipedia titles (in deterministic sorted batches of 8 — zero truncation!)
+    // Hydrate paragraph-local Wikipedia titles (deterministic sorted batches of 8)
     if (paraWikiTitles.size > 0) {
       const sortedTitles = Array.from(paraWikiTitles).sort();
       for (let i = 0; i < sortedTitles.length; i += 8) {
@@ -1684,7 +2125,7 @@
       }
     }
 
-    // Hydrate paragraph-local PubMed IDs (in deterministic sorted batches of 25 — zero truncation!)
+    // Hydrate paragraph-local PubMed IDs (deterministic sorted batches of 25)
     if (paraPmids.size > 0) {
       const sortedPmids = Array.from(paraPmids).sort();
       for (let i = 0; i < sortedPmids.length; i += 25) {
@@ -1719,43 +2160,155 @@
       }
     }
 
-    // Hydrate paragraph-local PMC Full-Text XML (deterministically sorted, up to 6 full-text articles per paragraph)
-    if (paraPmcIds.size > 0) {
-      const sortedPmc = Array.from(paraPmcIds).filter(Boolean).sort().slice(0, 6);
-      if (sortedPmc.length > 0) {
+    // Track which PMCIDs / DOIs obtained full body paragraphs so we know what still needs Worker hydration or restricted-hit reporting
+    const hydratedPmcSet = new Set();
+    const hydratedDoiSet = new Set();
+
+    // Hydrate paragraph-local PMC Full-Text (ranked by deterministic hit score instead of alphabetical PMC10...!)
+    if (pmcHitScores.size > 0) {
+      const rankedPmc = Array.from(pmcHitScores.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 10)
+        .map(([id]) => id);
+
+      for (let i = 0; i < rankedPmc.length; i += 5) {
+        const batch = rankedPmc.slice(i, i + 5);
         const xmlStr = await session.fetchText(
           "ncbi",
-          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${sortedPmc.join(",")}&retmode=xml`,
+          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${batch.join(",")}&retmode=xml`,
           14000
         );
         if (xmlStr) {
-          const xml = new DOMParser().parseFromString(xmlStr, "text/xml");
-          Array.from(xml.getElementsByTagName("article")).forEach((art) => {
-            const title = art.getElementsByTagName("article-title")[0]?.textContent?.replace(/\s+/g, " ").trim() || "PubMed Central Article";
-            let pmc = "";
-            let doi = "";
-            Array.from(art.getElementsByTagName("article-id")).forEach((aid) => {
-              if (aid.getAttribute("pub-id-type") === "pmc") pmc = aid.textContent.trim();
-              if (aid.getAttribute("pub-id-type") === "doi") doi = aid.textContent.trim();
-            });
-            const authors = Array.from(art.getElementsByTagName("surname"))
-              .slice(0, 4)
-              .map((n) => n.textContent.trim())
-              .filter(Boolean)
-              .join(", ");
-            const paras = Array.from(art.getElementsByTagName("p"))
-              .map((p) => p.textContent.replace(/\s+/g, " ").trim())
-              .filter((t) => t.split(/\s+/).length >= 6)
-              .slice(0, 140);
-            if (paras.length) {
+          // Split per <article> block so we can strip <ref-list>/<back> cleanly and extract up to 600 body paragraphs!
+          const artBlocks = xmlStr.match(/<article\b[\s\S]*?<\/article>/gi) || [];
+          for (const rawArt of artBlocks) {
+            const paras = extractJatsBodyParagraphsClient(rawArt);
+            if (paras.length >= 3) {
+              const doc = new DOMParser().parseFromString(rawArt, "text/xml");
+              const title = doc.getElementsByTagName("article-title")[0]?.textContent?.replace(/\s+/g, " ").trim() || "PubMed Central Article";
+              let pmc = "";
+              let doi = "";
+              Array.from(doc.getElementsByTagName("article-id")).forEach((aid) => {
+                if (aid.getAttribute("pub-id-type") === "pmc") pmc = aid.textContent.replace(/^PMC/i, "").trim();
+                if (aid.getAttribute("pub-id-type") === "doi") doi = aid.textContent.trim();
+              });
+              const authors = Array.from(doc.getElementsByTagName("surname"))
+                .slice(0, 4)
+                .map((n) => n.textContent.trim())
+                .filter(Boolean)
+                .join(", ");
+              if (pmc) hydratedPmcSet.add(pmc);
+              if (doi) hydratedDoiSet.add(doi.toLowerCase());
               paraWorks.push({
                 db: "PMC Full-Text",
                 title,
                 authors,
-                url: pmc ? `https://pmc.ncbi.nlm.nih.gov/articles/PMC${pmc.replace(/^PMC/i, "")}/` : doi ? `https://doi.org/${doi}` : "",
+                url: pmc ? `https://pmc.ncbi.nlm.nih.gov/articles/PMC${pmc}/` : doi ? `https://doi.org/${doi}` : "",
                 text: paras.join("\n")
               });
             }
+          }
+        }
+      }
+
+      // Fallback for PMCIDs where NCBI efetch returned a publisher-restricted empty XML stub:
+      // Try Europe PMC fullTextXML + NCBI BioC Open-Access JSON directly!
+      const missingPmc = rankedPmc.filter((id) => !hydratedPmcSet.has(id)).slice(0, 6);
+      await Promise.all(
+        missingPmc.map(async (pmcid) => {
+          const epmcXml = await session.fetchText(
+            "epmc",
+            `https://www.ebi.ac.uk/europepmc/webservices/rest/PMC${pmcid}/fullTextXML`,
+            8500
+          );
+          let paras = extractJatsBodyParagraphsClient(epmcXml);
+          if (paras.length < 3) {
+            const biocJson = await session.fetchJson(
+              "ncbi",
+              `https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_json/PMC${pmcid}/unicode`,
+              8500
+            );
+            if (biocJson) paras = extractBioCParagraphsClient(biocJson);
+          }
+          if (paras.length >= 3) {
+            hydratedPmcSet.add(pmcid);
+            paraWorks.push({
+              db: "PMC / BioC Open-Access",
+              title: paras[0].slice(0, 140),
+              authors: "",
+              url: `https://pmc.ncbi.nlm.nih.gov/articles/PMC${pmcid}/`,
+              text: paras.join("\n")
+            });
+          }
+        })
+      );
+    }
+
+    // Balanced Smart Hydration via Cloudflare Worker (/api/oa-fulltext):
+    // Unlimited structured XML/HTML across top 8 OA candidates + up to 4 Open-Access PDF parses per paragraph!
+    const paraRestrictedHits = [];
+    if (oaCandidateMap.size > 0) {
+      const rankedOa = Array.from(oaCandidateMap.values())
+        .sort(
+          (a, b) =>
+            b.hitCount - a.hitCount ||
+            (b.matchedViaFulltextSearch ? 1 : 0) - (a.matchedViaFulltextSearch ? 1 : 0) ||
+            a.key.localeCompare(b.key)
+        )
+        .slice(0, 8);
+
+      let pdfParsedCount = 0;
+      for (const cand of rankedOa) {
+        if (cand.pmcid && hydratedPmcSet.has(cand.pmcid)) continue;
+        if (cand.doi && hydratedDoiSet.has(cand.doi.toLowerCase())) continue;
+
+        const wRes = await session.hydrateViaWorker({
+          pmcid: cand.pmcid,
+          doi: cand.doi,
+          arxivId: cand.arxivId,
+          urls: Array.from(cand.urls).sort(),
+          allowPdf: pdfParsedCount < 4
+        });
+
+        if (wRes && wRes.ok && wRes.kind === "text" && Array.isArray(wRes.paragraphs) && wRes.paragraphs.length >= 3) {
+          if (cand.pmcid) hydratedPmcSet.add(cand.pmcid);
+          if (cand.doi) hydratedDoiSet.add(cand.doi.toLowerCase());
+          paraWorks.push({
+            db: "Open-Access Full-Text",
+            title: cand.title,
+            authors: cand.authors,
+            url: cand.url || wRes.sourceUrl || "",
+            text: wRes.paragraphs.join("\n")
+          });
+          continue;
+        }
+
+        if (wRes && wRes.ok && wRes.kind === "pdf" && wRes.arrayBuffer && pdfParsedCount < 4) {
+          pdfParsedCount++;
+          const pdfTxt = await extractOnlineOaPdf(wRes.arrayBuffer);
+          if (countWordsFast(pdfTxt) >= 40) {
+            if (cand.pmcid) hydratedPmcSet.add(cand.pmcid);
+            if (cand.doi) hydratedDoiSet.add(cand.doi.toLowerCase());
+            paraWorks.push({
+              db: "Open-Access PDF",
+              title: cand.title,
+              authors: cand.authors,
+              url: cand.url || wRes.sourceUrl || "",
+              text: pdfTxt
+            });
+            continue;
+          }
+        }
+
+        // If OpenAlex fulltext.search confirmed this free paper contains the paragraph's body terms,
+        // but the publisher blocked automated body download, record a non-inflating Full-Text Index Hit notice!
+        if (cand.matchedViaFulltextSearch && cand.hitCount >= 3) {
+          paraRestrictedHits.push({
+            key: cand.key,
+            title: cand.title,
+            authors: cand.authors,
+            url: cand.url || (cand.doi ? `https://doi.org/${cand.doi}` : ""),
+            hitCount: cand.hitCount
           });
         }
       }
@@ -1776,7 +2329,8 @@
       seen.add(k);
       deduped.push(w);
     }
-    return deduped;
+
+    return { works: deduped, restrictedHits: paraRestrictedHits };
   }
 
   function worksToCandidateSentences(works) {
@@ -2236,6 +2790,7 @@
       // Symmetric per-paragraph probe budget (identical = 10 for 1..8 paragraphs so P1, P2, P1+P2, and P2+P1 query identically!)
       const maxProbesPerPara = paraGroups.length <= 8 ? 10 : paraGroups.length <= 20 ? 5 : 3;
       const paraOnlineWorks = new Array(paraGroups.length).fill(null).map(() => []);
+      const paraRestrictedLists = new Array(paraGroups.length).fill(null).map(() => []);
 
       let onlineWorksCount = 0;
       let dbSummary = {};
@@ -2243,13 +2798,17 @@
 
       if ($("chk-online").checked && paraGroups.length > 0) {
         const oaKey = $("openalex-key")?.value.trim() || "";
-        try { if (oaKey) localStorage.setItem("veriscient_openalex_key_v1", oaKey); } catch (_) {}
-        const session = createSharedOnlineSession(signal, oaKey);
+        const serperKey = $("serper-key")?.value.trim() || "";
+        try {
+          if (oaKey) localStorage.setItem("veriscient_openalex_key_v1", oaKey);
+          if (serperKey) localStorage.setItem("veriscient_serper_key_v1", serperKey);
+        } catch (_) {}
+        const session = createSharedOnlineSession(signal, oaKey, serperKey);
 
         let completedParas = 0;
         let cursor = 0;
         const workerCount = Math.min(3, paraGroups.length);
-        setStep(24, `Querying OpenAlex, PubMed, Europe PMC, CrossRef & Wikipedia independently across ${paraGroups.length} paragraph(s)...`);
+        setStep(24, `Searching abstracts & Open-Access full texts independently across ${paraGroups.length} paragraph(s)...`);
 
         await Promise.all(
           Array.from({ length: workerCount }, async () => {
@@ -2257,12 +2816,14 @@
               if (signal.aborted) throw new Error("Scan cancelled.");
               const gIdx = cursor++;
               const pg = paraGroups[gIdx];
-              paraOnlineWorks[gIdx] = await retrieveParagraphOnlineWorks(pg.sentences, session, maxProbesPerPara);
+              const resPara = await retrieveParagraphOnlineWorks(pg.sentences, session, maxProbesPerPara);
+              paraOnlineWorks[gIdx] = resPara.works || [];
+              paraRestrictedLists[gIdx] = resPara.restrictedHits || [];
               completedParas++;
               const pct = 24 + Math.round((completedParas / Math.max(paraGroups.length, 1)) * 56);
               setStep(
                 pct,
-                `Retrieved candidate literature for ${completedParas} / ${paraGroups.length} paragraph(s)...`
+                `Hydrated abstracts & Open-Access full text for ${completedParas} / ${paraGroups.length} paragraph(s)...`
               );
             }
           })
@@ -2288,7 +2849,7 @@
       }
 
       if (signal.aborted) throw new Error("Scan cancelled.");
-      setStep(82, `Scoring ${paraGroups.length} paragraph(s) independently with isolated TF-IDF & alignment pools...`);
+      setStep(82, `Scoring ${paraGroups.length} paragraph(s) independently with document-level TF-IDF & alignment pools...`);
       await yieldToUI();
 
       const matches = {};
@@ -2380,6 +2941,26 @@
         }
       });
 
+      // Deduplicate non-inflating Publisher-Restricted Full-Text Index Hits (excluding papers already matched in sources!)
+      const matchedTitlesLower = new Set(sources.map((s) => s.title.toLowerCase()));
+      const matchedUrlsLower = new Set(sources.map((s) => (s.url || "").toLowerCase()).filter(Boolean));
+      const restrictedAgg = new Map();
+      for (const rList of paraRestrictedLists) {
+        for (const rh of rList) {
+          const tl = (rh.title || "").toLowerCase();
+          const ul = (rh.url || "").toLowerCase();
+          if ((tl && matchedTitlesLower.has(tl)) || (ul && matchedUrlsLower.has(ul))) continue;
+          if (!restrictedAgg.has(rh.key)) {
+            restrictedAgg.set(rh.key, { ...rh });
+          } else {
+            restrictedAgg.get(rh.key).hitCount += rh.hitCount;
+          }
+        }
+      }
+      const restrictedFtHits = Array.from(restrictedAgg.values())
+        .sort((a, b) => b.hitCount - a.hitCount || a.key.localeCompare(b.key))
+        .slice(0, 6);
+
       const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
       const report = {
         id: Date.now().toString(36),
@@ -2388,6 +2969,7 @@
         parsed,
         matches,
         sources,
+        restrictedFtHits,
         flaggedCount: Object.keys(matches).length,
         onlineWorksCount,
         dbSummary,
@@ -2425,6 +3007,12 @@
     $("openalex-key")?.addEventListener("input", () => {
       try { localStorage.setItem("veriscient_openalex_key_v1", $("openalex-key").value.trim()); } catch (_) {}
     });
+
+    const savedSerperKey = localStorage.getItem("veriscient_serper_key_v1") || "";
+    if (savedSerperKey && $("serper-key")) $("serper-key").value = savedSerperKey;
+    $("serper-key")?.addEventListener("input", () => {
+      try { localStorage.setItem("veriscient_serper_key_v1", $("serper-key").value.trim()); } catch (_) {}
+    });
   } catch (_) {}
 
   // ==================== SENTENCE-LEVEL MULTI-TIER REPORT RENDERER ====================
@@ -2461,13 +3049,44 @@
 
     $("coverage-banner").innerHTML = `
       <span>
-        <strong>Sentence-Level Coverage (v4.4 + OpenAlex):</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
+        <strong>Sentence-Level Coverage (v4.5 + Open-Access Full-Text):</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
         (<strong>${r.parsed.bodyWords.toLocaleString()}</strong> words) independently across <strong>${r.parsed.paragraphs.length.toLocaleString()}</strong> paragraph(s) against
         <strong>${r.totalCandidates.toLocaleString()}</strong> source sentences
         (${r.onlineWorksCount} online works${dbText ? " — " + esc(dbText) : ""}, ${corpus.length} local corpus docs)${onlineZeroWarning}${oaNotice}
       </span>
       <span class="mono-pill">${r.elapsed}s</span>
     `;
+
+    const rftWrap = $("restricted-ft-wrap");
+    if (rftWrap) {
+      const rHits = r.restrictedFtHits || [];
+      if (!rHits.length) {
+        rftWrap.style.display = "none";
+        rftWrap.innerHTML = "";
+      } else {
+        rftWrap.style.display = "block";
+        rftWrap.innerHTML = `
+          <div class="surface-card" style="border-left: 4px solid var(--tier-para-border); padding: 0.75rem 1rem; font-size: 0.81rem;">
+            <div style="font-weight: 700; color: var(--ink-primary); margin-bottom: 0.25rem;">
+              Full-Text Index Match Detected (Publisher Body Download Restricted — Not Counted in Similarity %)
+            </div>
+            <div style="color: var(--ink-secondary); margin-bottom: 0.45rem;">
+              OpenAlex's full-text index matched your passage inside the body of the article(s) below, but the publisher blocked automated server downloads of the full body text. Add a Serper API key or drop the article's PDF into <strong>Reference Corpus</strong> for 100% sentence-by-sentence highlighting:
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 0.28rem;">
+              ${rHits
+                .map((h) => {
+                  const link = h.url
+                    ? `<a href="${esc(h.url)}" target="_blank" rel="noopener" class="ext-link">${esc(h.title)} &nearr;</a>`
+                    : `<strong>${esc(h.title)}</strong>`;
+                  return `<div>&bull; ${link}${h.authors ? ` <span style="color: var(--ink-muted);">(${esc(h.authors)})</span>` : ""}</div>`;
+                })
+                .join("")}
+            </div>
+          </div>
+        `;
+      }
+    }
 
     $("kpi-overall").textContent = `${r.overallPct}%`;
     const pill = $("kpi-status-pill");
