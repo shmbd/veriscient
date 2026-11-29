@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&amp;family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,600;1,6..72,400&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=4.2" />
+  <link rel="stylesheet" href="./styles.css?v=4.3" />
   <!-- Mozilla PDF.js for client-side multi-page PDF text extraction -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
 </head>
@@ -99,8 +99,15 @@
 
             <label class="chk-label" for="chk-online">
               <input id="chk-online" type="checkbox" checked />
-              <span>Search live online databases per sentence (<strong>PubMed</strong>, <strong>PMC Full-Text</strong>, <strong>Europe PMC</strong>, <strong>CrossRef</strong>, <strong>Wikipedia</strong>)</span>
+              <span>Search live online databases per sentence (<strong>OpenAlex</strong>, <strong>PubMed</strong>, <strong>PMC Full-Text</strong>, <strong>Europe PMC</strong>, <strong>CrossRef</strong>, <strong>Wikipedia</strong>)</span>
             </label>
+
+            <div style="padding: 0.1rem 0 0.25rem;">
+              <label for="openalex-key" class="field-label" style="font-size: 0.72rem; margin-bottom: 0.2rem;">
+                OpenAlex API Key <span style="font-weight: 400; color: var(--ink-muted);">(Optional &middot; free at openalex.org/settings/api)</span>
+              </label>
+              <input id="openalex-key" type="password" class="text-input" style="padding: 0.38rem 0.55rem; font-size: 0.78rem;" placeholder="Leave blank for free IP quota, or paste key" autocomplete="off" />
+            </div>
 
             <label class="chk-label" for="chk-excl-refs">
               <input id="chk-excl-refs" type="checkbox" checked />
@@ -313,9 +320,9 @@
   </main>
 
   <footer class="site-footer">
-    VeriScient Sentence-Level Originality &amp; Semantic Similarity Suite &middot; Powered by live NCBI PubMed, PMC Full-Text, Europe PMC, CrossRef &amp; Wikipedia APIs.
+    VeriScient Sentence-Level Originality &amp; Semantic Similarity Suite &middot; Powered by live OpenAlex, NCBI PubMed, PMC Full-Text, Europe PMC, CrossRef &amp; Wikipedia APIs.
   </footer>
 
-  <script src="./app.js?v=4.2" defer></script>
+  <script src="./app.js?v=4.3" defer></script>
 </body>
 </html>
