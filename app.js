@@ -1714,6 +1714,7 @@
     };
 
     return {
+      signal,
       openAlexKey,
       serperKey,
       getOpenAlexNote: () => [openAlexNote, serperNote].filter(Boolean).join(" · "),
@@ -2297,6 +2298,62 @@
               text: pdfTxt
             });
             continue;
+          }
+        }
+
+        // Direct browser CORS fallback when running in static-only mode (without worker.js):
+        // 1) Resolve DOI -> Europe PMC fullTextXML directly via CORS
+        // 2) Fetch OpenAlex Content API PDF directly via CORS when OpenAlex API key is set
+        if (!wRes) {
+          if (cand.doi) {
+            const epmcDoi = await session.fetchJson(
+              "epmc",
+              `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent('DOI:"' + cand.doi + '"')}&resultType=core&pageSize=1&format=json`,
+              6500
+            );
+            const recPmc = String(epmcDoi?.resultList?.result?.[0]?.pmcid || "").replace(/^PMC/i, "").trim();
+            if (recPmc && !hydratedPmcSet.has(recPmc)) {
+              const epmcXml = await session.fetchText(
+                "epmc",
+                `https://www.ebi.ac.uk/europepmc/webservices/rest/PMC${recPmc}/fullTextXML`,
+                8500
+              );
+              const paras = extractJatsBodyParagraphsClient(epmcXml);
+              if (paras.length >= 3) {
+                hydratedPmcSet.add(recPmc);
+                hydratedDoiSet.add(cand.doi.toLowerCase());
+                paraWorks.push({
+                  db: "Europe PMC Full-Text",
+                  title: cand.title,
+                  authors: cand.authors,
+                  url: cand.url || `https://pmc.ncbi.nlm.nih.gov/articles/PMC${recPmc}/`,
+                  text: paras.join("\n")
+                });
+                continue;
+              }
+            }
+          }
+
+          const oaContentPdfUrl = Array.from(cand.urls).find((u) => u.includes("content.openalex.org/works/"));
+          if (oaContentPdfUrl && pdfParsedCount < 4) {
+            try {
+              const pdfRes = await fetchBounded(oaContentPdfUrl, session.signal, 12000);
+              if (pdfRes && pdfRes.ok) {
+                pdfParsedCount++;
+                const pdfTxt = await extractOnlineOaPdf(await pdfRes.arrayBuffer());
+                if (countWordsFast(pdfTxt) >= 40) {
+                  if (cand.doi) hydratedDoiSet.add(cand.doi.toLowerCase());
+                  paraWorks.push({
+                    db: "OpenAlex Full-Text PDF",
+                    title: cand.title,
+                    authors: cand.authors,
+                    url: cand.url,
+                    text: pdfTxt
+                  });
+                  continue;
+                }
+              }
+            } catch (_) {}
           }
         }
 
