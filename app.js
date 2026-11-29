@@ -489,9 +489,10 @@
   function normalizeText(t) {
     return String(t ?? "")
       .replace(/\r\n/g, "\n")
+      .replace(/\[([^\]]+)\]\(https?:\/\/[^)\s]+\)/g, "$1")
       .replace(/[\u2009\u202f\u00a0]/g, " ")
       .replace(/[\u2010\u2011\u2012\u2013\u2014\u2212]/g, "-")
-      .replace(/\ufb01/g, "fi")
+      .replace(/\ue62e|\ufb01/g, "fi")
       .replace(/\ufb02/g, "fl")
       .trim();
   }
@@ -1290,16 +1291,44 @@
 
     const ranked = [...selected].sort((a, b) => b.specificity - a.specificity);
     return {
-      epmcProbes: selected.slice(0, 14),
-      crossrefProbes: selected.slice(0, 10),
+      openAlexProbes: selected.slice(0, 8),
+      epmcProbes: selected.slice(0, 10),
+      crossrefProbes: selected.slice(0, 8),
       wikiProbes: ranked.slice(0, 5),
       pubmedProbes: selected.slice(0, 8),
-      pmcPhraseProbes: ranked.slice(0, 3)
+      pmcPhraseProbes: ranked.slice(0, 4)
     };
   }
 
   function stripHtml(s) {
     return String(s ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  }
+
+  // Reconstruct plain-text abstract from OpenAlex's inverted index ({ "word": [pos1, pos2], ... })
+  function reconstructOpenAlexAbstract(inv) {
+    if (!inv || typeof inv !== "object") return "";
+    let maxPos = -1;
+    const entries = Object.entries(inv);
+    for (let i = 0; i < entries.length; i++) {
+      const posArr = entries[i][1];
+      if (Array.isArray(posArr)) {
+        for (let k = 0; k < posArr.length; k++) {
+          if (posArr[k] > maxPos && posArr[k] < 12000) maxPos = posArr[k];
+        }
+      }
+    }
+    if (maxPos < 0) return "";
+    const words = new Array(maxPos + 1);
+    for (let i = 0; i < entries.length; i++) {
+      const [token, posArr] = entries[i];
+      if (Array.isArray(posArr)) {
+        for (let k = 0; k < posArr.length; k++) {
+          const p = posArr[k];
+          if (p >= 0 && p <= maxPos) words[p] = token;
+        }
+      }
+    }
+    return stripHtml(words.filter(Boolean).join(" "));
   }
 
   async function fetchBounded(url, userSignal, timeoutMs = 12000) {
@@ -1318,22 +1347,79 @@
     }
   }
 
-  async function queryOnlineDatabases(sentences, signal, onStep) {
+  async function queryOnlineDatabases(sentences, signal, onStep, openAlexKey = "") {
     const plan = buildMosaicSearchPlan(sentences);
     const allWorks = [];
     const byDb = {};
     const discoveredPmcIds = new Set();
+    const pmids = new Set();
+    let openAlexNote = "";
     const countWork = (dbName) => { byDb[dbName] = (byDb[dbName] || 0) + 1; };
 
-    onStep(26, `Querying ${plan.epmcProbes.length} sentence probes across PubMed, Europe PMC, CrossRef & Wikipedia...`);
+    onStep(26, `Querying ${plan.epmcProbes.length} sentence probes across OpenAlex, PubMed, Europe PMC, CrossRef & Wikipedia...`);
 
-    // Separate per-host concurrency pools (max 2 per host) prevent server rate-shaping & CORS 429 drops!
-    const epmcTasks = plan.epmcProbes.map((p) => async () => {
+    // 1. OpenAlex (250M+ works across all disciplines, with reconstructed inverted-index abstracts + PMC discovery)
+    let openAlexRateLimited = false;
+    const oaKeySuffix = openAlexKey ? `&api_key=${encodeURIComponent(openAlexKey)}` : "";
+    const openAlexTasks = plan.openAlexProbes.map((p) => async () => {
+      if (openAlexRateLimited) return;
+      try {
+        const qStr = p.naturalQuery || p.anchorQuery;
+        const r = await fetchBounded(
+          `https://api.openalex.org/works?search=${encodeURIComponent(qStr)}&per-page=5&select=id,doi,ids,title,authorships,abstract_inverted_index${oaKeySuffix}`,
+          signal,
+          9000
+        );
+        if (r.status === 429 || r.status === 401 || r.status === 403) {
+          openAlexRateLimited = true;
+          openAlexNote =
+            r.status === 429 && !openAlexKey
+              ? "OpenAlex anonymous IP quota reached — add a free key from openalex.org/settings/api for 1,000+ daily searches"
+              : `OpenAlex HTTP ${r.status}`;
+          return;
+        }
+        if (r.ok) {
+          const d = await r.json();
+          for (const it of d?.results || []) {
+            const title = stripHtml(it.title || "");
+            const abs = reconstructOpenAlexAbstract(it.abstract_inverted_index);
+            if (it.ids?.pmcid) {
+              const cleanPmc = String(it.ids.pmcid).replace(/^.*PMC/i, "").replace(/[^0-9]/g, "");
+              if (cleanPmc) discoveredPmcIds.add(cleanPmc);
+            }
+            if (it.ids?.pmid) {
+              const cleanPmid = String(it.ids.pmid).replace(/[^0-9]/g, "");
+              if (cleanPmid) pmids.add(cleanPmid);
+            }
+            if (title || abs) {
+              const authors = (it.authorships || [])
+                .slice(0, 4)
+                .map((a) => a?.author?.display_name || "")
+                .filter(Boolean)
+                .join(", ");
+              const url = it.doi || it.id || "";
+              allWorks.push({
+                db: "OpenAlex",
+                title: title || "OpenAlex Scholarly Record",
+                authors,
+                url,
+                text: `${title}. ${abs}`
+              });
+            }
+          }
+        }
+      } catch (_) {}
+    });
+
+    // 2. Europe PMC with 5.5s circuit-breaker so slow EBI responses never stall OpenAlex or PubMed
+    let epmcTimeouts = 0;
+    const epmcTasks = plan.epmcProbes.slice(0, 6).map((p) => async () => {
+      if (epmcTimeouts >= 2) return;
       try {
         const r = await fetchBounded(
           `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(p.anchorQuery)}&resultType=core&pageSize=4&format=json`,
           signal,
-          14000
+          5500
         );
         if (r.ok) {
           const d = await r.json();
@@ -1341,7 +1427,7 @@
           for (const it of list) {
             const title = stripHtml(it.title);
             const abs = stripHtml(it.abstractText);
-            if (it.pmcid && it.inEPMC === "Y") {
+            if (it.pmcid && (it.inEPMC === "Y" || it.inPMC === "Y")) {
               discoveredPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
             }
             if (title || abs) {
@@ -1349,28 +1435,10 @@
               allWorks.push({ db: "Europe PMC", title, authors: it.authorString || "", url, text: `${title}. ${abs}` });
             }
           }
-          // If anchor query returned 0 hits, try exact 6-word phrase in Europe PMC full-text index
-          if (list.length === 0 && p.phrase && p.phrase.split(/\s+/).length >= 5) {
-            const r2 = await fetchBounded(
-              `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent('"' + p.phrase + '"')}&resultType=core&pageSize=3&format=json`,
-              signal,
-              12000
-            );
-            if (r2.ok) {
-              const d2 = await r2.json();
-              for (const it of d2?.resultList?.result || []) {
-                const title = stripHtml(it.title);
-                const abs = stripHtml(it.abstractText);
-                if (it.pmcid) discoveredPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
-                if (title || abs) {
-                  const url = it.doi ? `https://doi.org/${it.doi}` : it.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${it.pmid}/` : "";
-                  allWorks.push({ db: "Europe PMC", title, authors: it.authorString || "", url, text: `${title}. ${abs}` });
-                }
-              }
-            }
-          }
         }
-      } catch (_) {}
+      } catch (_) {
+        epmcTimeouts++;
+      }
     });
 
     const crossrefTasks = plan.crossrefProbes.slice(0, 5).map((p, idx) => async () => {
@@ -1379,7 +1447,7 @@
         const r = await fetchBounded(
           `https://api.crossref.org/works?query=${encodeURIComponent(p.naturalQuery)}&rows=4&select=DOI,title,abstract,author,URL`,
           signal,
-          12000
+          10000
         );
         if (r.ok) {
           const d = await r.json();
@@ -1407,7 +1475,7 @@
         const sr = await fetchBounded(
           `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(p.wikiQuery)}&srlimit=2&format=json&origin=*`,
           signal,
-          10000
+          9000
         );
         if (sr.ok) {
           const sd = await sr.json();
@@ -1418,8 +1486,7 @@
       } catch (_) {}
     });
 
-    // NCBI PubMed rate-spaced queue running in parallel with the other 3 hosts
-    const pmids = new Set();
+    // NCBI PubMed rate-spaced queue running in parallel with OpenAlex, Europe PMC, CrossRef & Wikipedia
     const pubmedQueuePromise = (async () => {
       for (const p of plan.pubmedProbes) {
         if (signal.aborted) return;
@@ -1428,7 +1495,7 @@
           const r = await fetchBounded(
             `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&sort=relevance&term=${encodeURIComponent(p.anchorQuery)}&retmax=5&retmode=json`,
             signal,
-            14000
+            10000
           );
           let ids = [];
           if (r.ok) {
@@ -1436,13 +1503,12 @@
             ids = d?.esearchresult?.idlist || [];
             ids.forEach((id) => pmids.add(id));
           }
-          // Phrase fallback on PubMed if anchor query returned 0 hits
           if (ids.length === 0 && p.phrase && p.phrase.split(/\s+/).length >= 5) {
             await sleep(360);
             const r2 = await fetchBounded(
               `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&sort=relevance&term=${encodeURIComponent('"' + p.phrase + '"')}&retmax=4&retmode=json`,
               signal,
-              12000
+              9000
             );
             if (r2.ok) {
               const d2 = await r2.json();
@@ -1454,6 +1520,7 @@
     })();
 
     await Promise.all([
+      runPool(openAlexTasks, 2),
       runPool(epmcTasks, 2),
       runPool(crossrefTasks, 1),
       runPool(wikiTasks, 2),
@@ -1590,7 +1657,7 @@
       countWork(w.db);
       deduped.push(w);
     }
-    return { works: deduped, byDb };
+    return { works: deduped, byDb, openAlexNote };
   }
 
   // ==================== INDEPENDENT SENTENCE & SUB-CLAUSE MOSAIC ALIGNMENT ====================
@@ -2002,8 +2069,13 @@
 
       let onlineWorksCount = 0;
       let dbSummary = {};
+      let openAlexNote = "";
       if ($("chk-online").checked) {
-        const { works, byDb } = await queryOnlineDatabases(parsed.sentences, signal, setStep);
+        const oaKey = $("openalex-key")?.value.trim() || "";
+        try { if (oaKey) localStorage.setItem("veriscient_openalex_key_v1", oaKey); } catch (_) {}
+        const resOnline = await queryOnlineDatabases(parsed.sentences, signal, setStep, oaKey);
+        const { works, byDb } = resOnline;
+        openAlexNote = resOnline.openAlexNote || "";
         onlineWorksCount = works.length;
         dbSummary = byDb;
 
@@ -2110,6 +2182,7 @@
         flaggedCount: Object.keys(matches).length,
         onlineWorksCount,
         dbSummary,
+        openAlexNote,
         totalCandidates: totalIndexedCandidates,
         elapsed,
         overallPct: +(Math.min(1, (exW + paW + seW) / denom) * 100).toFixed(1),
@@ -2136,6 +2209,14 @@
       activeAbort = null;
     }
   });
+
+  try {
+    const savedOaKey = localStorage.getItem("veriscient_openalex_key_v1") || "";
+    if (savedOaKey && $("openalex-key")) $("openalex-key").value = savedOaKey;
+    $("openalex-key")?.addEventListener("input", () => {
+      try { localStorage.setItem("veriscient_openalex_key_v1", $("openalex-key").value.trim()); } catch (_) {}
+    });
+  } catch (_) {}
 
   // ==================== SENTENCE-LEVEL MULTI-TIER REPORT RENDERER ====================
   function tierClasses(matchType) {
@@ -2165,13 +2246,16 @@
       $("chk-online").checked && r.onlineWorksCount === 0
         ? ` <strong style="color: var(--tier-exact-border);">[Warning: 0 online records reached — make sure you open your live Cloudflare URL directly in a normal browser tab, not inside an embedded preview iframe]</strong>`
         : "";
+    const oaNotice = r.openAlexNote
+      ? ` <strong style="color: var(--tier-para-border);">[${esc(r.openAlexNote)}]</strong>`
+      : "";
 
     $("coverage-banner").innerHTML = `
       <span>
-        <strong>Sentence-Level Coverage (v4.2):</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
+        <strong>Sentence-Level Coverage (v4.3 + OpenAlex):</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
         (<strong>${r.parsed.bodyWords.toLocaleString()}</strong> words) independently against
         <strong>${r.totalCandidates.toLocaleString()}</strong> source sentences
-        (${r.onlineWorksCount} online works${dbText ? " — " + esc(dbText) : ""}, ${corpus.length} local corpus docs)${onlineZeroWarning}
+        (${r.onlineWorksCount} online works${dbText ? " — " + esc(dbText) : ""}, ${corpus.length} local corpus docs)${onlineZeroWarning}${oaNotice}
       </span>
       <span class="mono-pill">${r.elapsed}s</span>
     `;
