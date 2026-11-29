@@ -1,7 +1,7 @@
 /* ==========================================================================
-   VeriScient — Sentence-Level, Mosaic & Semantic Paraphrase Engine (v4.2)
-   - Granular Sentence, Sub-Clause & Sliding-Window Segmentation
-   - Independent Per-Sentence Multi-Source Retrieval (Mosaic Plagiarism)
+   VeriScient — Order-Independent Paragraph & Sentence Plagiarism Engine (v4.4)
+   - Independent Per-Paragraph Retrieval & Candidate Scoring (Order-Invariant)
+   - Granular Sentence, Sub-Clause & Sliding-Window Segmentation (Zero Truncation)
    - Hybrid Lexical + TF-IDF Concept/Subword Cosine Semantic Similarity
    - Distinct Tier Reporting: Exact / Verbatim vs. Paraphrased / Semantic
    ========================================================================== */
@@ -346,7 +346,7 @@
   function stripInlineCitations(text) {
     return String(text ?? "")
       .replace(/\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]/g, " ")
-      .replace(/\((?:[A-Z][A-Za-z'-]+(?:\s+(?:et\s+al\.?|and\s+[A-Z][A-Za-z'-]+|&\s*[A-Z][A-Za-z'-]+))?,?\s*\d{4}[a-z]?(?:\s*;\s*[^)]*)?)\)/g, " ")
+      .replace(/\((?:[A-Z][A-Za-z\u00C0-\u017F'-]+(?:\s+(?:et\s+al\.?|and\s+[A-Z][A-Za-z\u00C0-\u017F'-]+|&\s*[A-Z][A-Za-z\u00C0-\u017F'-]+))?,?\s*\d{4}[a-z]?(?:\s*[,;]\s*[^)]*)?)\)/g, " ")
       .replace(/\s+/g, " ")
       .trim();
   }
@@ -501,21 +501,6 @@
     const clean = normalizeText(para);
     if (!clean) return [];
 
-    if (clean.length > 3500) {
-      const chunks = [];
-      let start = 0;
-      while (start < clean.length) {
-        let end = Math.min(start + 3500, clean.length);
-        if (end < clean.length) {
-          const boundary = clean.lastIndexOf(". ", end);
-          if (boundary > start + 800) end = boundary + 1;
-        }
-        chunks.push(...splitSentences(clean.slice(start, end)));
-        start = end;
-      }
-      return chunks;
-    }
-
     const p = clean
       .replace(/\b([A-Za-z])\.([A-Za-z])\.(?:([A-Za-z])\.)?/g, (m) => m.replace(/\./g, DOT))
       .replace(/\b([A-Za-z]{1,8}(?:\s+al)?)\.,?/g, (m, w) => (ABBR.has(w.toLowerCase()) ? m.replace(/\./g, DOT) : m))
@@ -525,8 +510,8 @@
 
     const results = [];
     let last = 0;
-    // Supports sentence ends after citations "[12]." or "(2024)." and scientific lowercase prefixes like mRNA, p53, rRNA
-    const boundaryRe = /([.!?]["')\]]*(?:\s*\[\d+(?:[-–,]\d+)*\])?)\s+(?=[A-Z0-9"(\[]|(?:mRNA|rRNA|tRNA|cDNA|gRNA|siRNA|miRNA|p53|iPSC)\b)/g;
+    // Supports ASCII & curly quotes, trailing citations "[12]." / "(2024).", and lowercase scientific prefixes
+    const boundaryRe = /([.!?]["'\u201d\u2019)\]]*(?:\s*\[\d+(?:[-–,]\d+)*\])?)\s+(?=[A-Z0-9"\u201c\u2018(\[\u03b1-\u03c9]|(?:mRNA|rRNA|tRNA|cDNA|gRNA|siRNA|miRNA|p53|iPSC|eGFP)\b)/g;
     let m;
     while ((m = boundaryRe.exec(p)) !== null) {
       const cut = m.index + m[1].length;
@@ -569,9 +554,76 @@
     return false;
   }
 
+  // Symmetrically split normalized text into independent paragraphs whether separated by blank lines (\n\n)
+  // or single newlines (\n), while still joining narrow hard-wrapped PDF column lines when present.
+  function splitIntoParagraphBlocks(norm) {
+    const rawBlocks = norm.split(/\n\s*\n+/);
+    const out = [];
+
+    for (let b = 0; b < rawBlocks.length; b++) {
+      const lines = rawBlocks[b]
+        .split(/\n+/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      if (lines.length === 0) continue;
+      if (lines.length === 1) {
+        out.push(lines[0]);
+        continue;
+      }
+
+      let midWrapCount = 0;
+      const nonFinal = lines.length - 1;
+      for (let i = 0; i < nonFinal; i++) {
+        if (lines[i].length <= 88 && !/[.!?:;]["'\u201d\u2019)\]]*$/.test(lines[i])) {
+          midWrapCount++;
+        }
+      }
+      const isHardWrappedColumnBlock = lines.length >= 3 && midWrapCount / nonFinal >= 0.5;
+
+      if (!isHardWrappedColumnBlock) {
+        for (let i = 0; i < lines.length; i++) {
+          if (
+            out.length > 0 &&
+            i > 0 &&
+            lines[i - 1].length <= 88 &&
+            !/[.!?:;]["'\u201d\u2019)\]]*$/.test(lines[i - 1]) &&
+            /^[a-z]/.test(lines[i])
+          ) {
+            out[out.length - 1] += ` ${lines[i]}`;
+          } else {
+            out.push(lines[i]);
+          }
+        }
+      } else {
+        let cur = lines[0];
+        for (let i = 1; i < lines.length; i++) {
+          const prev = lines[i - 1];
+          const nxt = lines[i];
+          const prevEndsSent = /[.!?]["'\u201d\u2019)\]]*$/.test(prev);
+          if (prevEndsSent && prev.length < 68 && /^[A-Z"\u201c(\[]/.test(nxt)) {
+            out.push(cur);
+            cur = nxt;
+          } else {
+            cur += ` ${nxt}`;
+          }
+        }
+        if (cur) out.push(cur);
+      }
+    }
+    return out;
+  }
+
+  function isLikelyBibliographyEntry(paraText) {
+    const t = paraText.trim();
+    if (/^(?:\[\d+\]|\d+\.\s+[A-Z])/.test(t) && /\b(?:19|20)\d{2}[a-z]?\b/.test(t)) return true;
+    if (/\b(?:doi\s*:|10\.\d{4,9}\/|https?:\/\/doi\.org\/|vol\.\s*\d+|pp\.\s*\d+|\d+\s*:\s*\d+[-–]\d+)/i.test(t)) return true;
+    if (/^[A-Z][A-Za-z\u00C0-\u017F'-]+,\s*(?:[A-Z]\.\s*)+/.test(t) && /\b(?:19|20)\d{2}[a-z]?\b/.test(t)) return true;
+    return false;
+  }
+
   async function parseDocumentAsync(rawText, excludeRefs = true, excludeQuotes = false, onProgress = null) {
     const norm = normalizeText(rawText);
-    const paras = norm.split(/\n\s*\n/);
+    const paras = splitIntoParagraphBlocks(norm);
     let sec = "body";
     const pList = [];
     const sList = [];
@@ -590,6 +642,11 @@
         sec = "references";
         pList.push({ index: pIdx, section: "heading", text: t });
         continue;
+      }
+
+      // Prevent sticky "references" state from swallowing a subsequent prose paragraph pasted below References
+      if (sec === "references" && !isLikelyBibliographyEntry(t) && countWordsFast(t) >= 20) {
+        sec = "body";
       }
 
       const isQuote = (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("\u201c") && t.endsWith("\u201d"));
@@ -762,7 +819,7 @@
           arr = [];
           bg.set(k, arr);
         }
-        if (arr.length < 8 && arr[arr.length - 1] !== j) arr.push(j);
+        if (arr.length < 32 && arr[arr.length - 1] !== j) arr.push(j);
       }
       if (j < toks.length - 2) {
         trigrams.add(`${toks[j].stem}|${toks[j + 1].stem}|${toks[j + 2].stem}`);
@@ -1236,67 +1293,45 @@
       phrase: bestWin,
       anchorQuery,
       wikiQuery: naturalWikiTerms.length >= 2 ? naturalWikiTerms.join(" ") : anchorQuery,
-      naturalQuery: clean.replace(/[^\w\s-]/g, " ").replace(/\s+/g, " ").trim().split(" ").slice(0, 15).join(" ")
+      naturalQuery: clean.replace(/[^\w\s-]/g, " ").replace(/\s+/g, " ").trim().split(" ").slice(0, 24).join(" ")
     };
   }
 
-  function buildMosaicSearchPlan(sentences) {
+  // Build an order-invariant search plan strictly for ONE paragraph's sentences (zero cross-paragraph slot stealing!)
+  function buildParagraphSearchPlan(paraSentences, maxProbesPerPara = 10) {
     const probes = [];
-    const seenAnchorKeys = new Set();
+    const seenKeys = new Set();
 
-    // Build independent probes for EVERY eligible sentence (and distinct sub-clauses on compound sentences)
-    for (let i = 0; i < sentences.length; i++) {
-      const s = sentences[i];
+    for (let i = 0; i < paraSentences.length; i++) {
+      const s = paraSentences[i];
       if (s.wordCount < 6 || s.boilerplate) continue;
 
       const units = s.clauses && s.clauses.length >= 2 ? [s.text, ...s.clauses.map((c) => c.text)] : [s.text];
       for (let u = 0; u < units.length; u++) {
         const p = buildSentenceProbe(units[u]);
         if (!p) continue;
-        const dedupKey = `${p.anchorQuery.toLowerCase()}::${p.phrase.toLowerCase().slice(0, 20)}`;
-        if (seenAnchorKeys.has(dedupKey)) continue;
-        seenAnchorKeys.add(dedupKey);
-        probes.push({ ...p, sentenceIndex: s.index, paragraphIndex: s.paragraphIndex });
+        const dedupKey = `${p.anchorQuery.toLowerCase()}::${p.phrase.toLowerCase()}`;
+        if (seenKeys.has(dedupKey)) continue;
+        seenKeys.add(dedupKey);
+        probes.push({ ...p, dedupKey });
       }
     }
 
-    let selected = probes;
-    const maxProbes = 14;
-    if (probes.length > maxProbes) {
-      const byPara = new Map();
-      probes.forEach((p) => {
-        if (!byPara.has(p.paragraphIndex)) byPara.set(p.paragraphIndex, []);
-        byPara.get(p.paragraphIndex).push(p);
-      });
-      byPara.forEach((arr) => arr.sort((a, b) => b.specificity - a.specificity));
+    // Permutation-invariant deterministic ranking: probe selection depends ONLY on this paragraph's own sentence set,
+    // NEVER on paragraph position or other paragraphs. Scaling with paraSentences.length also prevents probe starvation in 12+ sentence blocks.
+    const effectiveMax = Math.max(maxProbesPerPara, Math.min(28, paraSentences.length * 2));
+    const ranked = [...probes].sort(
+      (a, b) => b.specificity - a.specificity || a.dedupKey.localeCompare(b.dedupKey)
+    );
+    const selected = ranked.slice(0, effectiveMax);
 
-      const picked = [];
-      const pickedSet = new Set();
-      const paraKeys = Array.from(byPara.keys());
-      const step = Math.max(1, Math.ceil(paraKeys.length / maxProbes));
-      for (let k = 0; k < paraKeys.length && picked.length < maxProbes; k += step) {
-        const topP = byPara.get(paraKeys[k])[0];
-        if (topP) {
-          picked.push(topP);
-          pickedSet.add(topP);
-        }
-      }
-      const rest = [...probes].sort((a, b) => b.specificity - a.specificity);
-      for (const p of rest) {
-        if (picked.length >= maxProbes) break;
-        if (!pickedSet.has(p)) picked.push(p);
-      }
-      selected = picked;
-    }
-
-    const ranked = [...selected].sort((a, b) => b.specificity - a.specificity);
     return {
-      openAlexProbes: selected.slice(0, 8),
-      epmcProbes: selected.slice(0, 10),
-      crossrefProbes: selected.slice(0, 8),
-      wikiProbes: ranked.slice(0, 5),
-      pubmedProbes: selected.slice(0, 8),
-      pmcPhraseProbes: ranked.slice(0, 4)
+      openAlexProbes: selected,
+      epmcProbes: selected,
+      crossrefProbes: selected.slice(0, Math.min(selected.length, Math.max(6, Math.ceil(effectiveMax * 0.6)))),
+      wikiProbes: selected.slice(0, Math.min(selected.length, Math.max(4, Math.ceil(effectiveMax * 0.4)))),
+      pubmedProbes: selected,
+      pmcPhraseProbes: selected.slice(0, Math.min(selected.length, Math.max(3, Math.ceil(effectiveMax * 0.35))))
     };
   }
 
@@ -1347,224 +1382,320 @@
     }
   }
 
-  async function queryOnlineDatabases(sentences, signal, onStep, openAlexKey = "") {
-    const plan = buildMosaicSearchPlan(sentences);
-    const allWorks = [];
-    const byDb = {};
-    const discoveredPmcIds = new Set();
-    const pmids = new Set();
+  // Per-host rate-paced scheduler with automatic 429 / 503 backoff & URL response memoization
+  // Guarantees later paragraphs are NEVER dropped due to sequential rate-limiting from earlier paragraphs.
+  function createRateQueue(concurrency, minSpacingMs) {
+    let active = 0;
+    let nextAllowedAt = 0;
+    const waiting = [];
+
+    const pump = () => {
+      while (active < concurrency && waiting.length > 0) {
+        const job = waiting.shift();
+        active++;
+        (async () => {
+          try {
+            if (minSpacingMs > 0) {
+              const now = performance.now();
+              const waitMs = Math.max(0, nextAllowedAt - now);
+              nextAllowedAt = Math.max(now, nextAllowedAt) + minSpacingMs;
+              if (waitMs > 0) await sleep(waitMs);
+            }
+            const val = await job.fn();
+            job.resolve(val);
+          } catch (err) {
+            job.reject(err);
+          } finally {
+            active--;
+            pump();
+          }
+        })();
+      }
+    };
+
+    return (fn) =>
+      new Promise((resolve, reject) => {
+        waiting.push({ fn, resolve, reject });
+        pump();
+      });
+  }
+
+  function createSharedOnlineSession(signal, openAlexKey = "") {
+    const queues = {
+      openalex: createRateQueue(2, 210),
+      epmc: createRateQueue(3, 120),
+      crossref: createRateQueue(2, 520),
+      ncbi: createRateQueue(1, 360),
+      wiki: createRateQueue(3, 100)
+    };
+
+    const jsonMemo = new Map();
+    const textMemo = new Map();
+    let openAlexDailyExhausted = false;
     let openAlexNote = "";
-    const countWork = (dbName) => { byDb[dbName] = (byDb[dbName] || 0) + 1; };
 
-    onStep(26, `Querying ${plan.epmcProbes.length} sentence probes across OpenAlex, PubMed, Europe PMC, CrossRef & Wikipedia...`);
+    const fetchResilient = async (hostKey, url, timeoutMs, asText = false, maxRetries = 2) => {
+      const memo = asText ? textMemo : jsonMemo;
+      if (memo.has(url)) return memo.get(url);
 
-    // 1. OpenAlex (250M+ works across all disciplines, with reconstructed inverted-index abstracts + PMC discovery)
-    let openAlexRateLimited = false;
-    const oaKeySuffix = openAlexKey ? `&api_key=${encodeURIComponent(openAlexKey)}` : "";
-    const openAlexTasks = plan.openAlexProbes.map((p) => async () => {
-      if (openAlexRateLimited) return;
-      try {
-        const qStr = p.naturalQuery || p.anchorQuery;
-        const r = await fetchBounded(
-          `https://api.openalex.org/works?search=${encodeURIComponent(qStr)}&per-page=5&select=id,doi,ids,title,authorships,abstract_inverted_index${oaKeySuffix}`,
-          signal,
-          9000
-        );
-        if (r.status === 429 || r.status === 401 || r.status === 403) {
-          openAlexRateLimited = true;
-          openAlexNote =
-            r.status === 429 && !openAlexKey
-              ? "OpenAlex anonymous IP quota reached — add a free key from openalex.org/settings/api for 1,000+ daily searches"
-              : `OpenAlex HTTP ${r.status}`;
-          return;
-        }
-        if (r.ok) {
-          const d = await r.json();
-          for (const it of d?.results || []) {
-            const title = stripHtml(it.title || "");
-            const abs = reconstructOpenAlexAbstract(it.abstract_inverted_index);
-            if (it.ids?.pmcid) {
-              const cleanPmc = String(it.ids.pmcid).replace(/^.*PMC/i, "").replace(/[^0-9]/g, "");
-              if (cleanPmc) discoveredPmcIds.add(cleanPmc);
+      const p = (async () => {
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+          if (signal?.aborted) throw new Error("Scan cancelled.");
+          if (hostKey === "openalex" && openAlexDailyExhausted) return null;
+
+          try {
+            const res = await queues[hostKey](() => fetchBounded(url, signal, timeoutMs));
+            if (res.ok) {
+              return asText ? await res.text() : await res.json();
             }
-            if (it.ids?.pmid) {
-              const cleanPmid = String(it.ids.pmid).replace(/[^0-9]/g, "");
-              if (cleanPmid) pmids.add(cleanPmid);
+
+            if (hostKey === "openalex" && (res.status === 429 || res.status === 401 || res.status === 403)) {
+              let errBody = null;
+              try { errBody = await res.json(); } catch (_) {}
+              if (res.status === 401 || res.status === 403 || errBody?.reason === "daily_budget") {
+                openAlexDailyExhausted = true;
+                openAlexNote =
+                  res.status === 429 && !openAlexKey
+                    ? "OpenAlex anonymous IP quota reached — add a free key from openalex.org/settings/api for 1,000+ daily searches"
+                    : `OpenAlex HTTP ${res.status}`;
+                return null;
+              }
+              // Transient per-second rate limit -> backoff and retry so later paragraphs succeed!
+              if (attempt < maxRetries) {
+                await sleep(1150 * (attempt + 1));
+                continue;
+              }
+              return null;
             }
-            if (title || abs) {
-              const authors = (it.authorships || [])
-                .slice(0, 4)
-                .map((a) => a?.author?.display_name || "")
-                .filter(Boolean)
-                .join(", ");
-              const url = it.doi || it.id || "";
-              allWorks.push({
-                db: "OpenAlex",
-                title: title || "OpenAlex Scholarly Record",
-                authors,
-                url,
-                text: `${title}. ${abs}`
-              });
+
+            if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxRetries) {
+              await sleep(1100 * (attempt + 1));
+              continue;
             }
+            return null;
+          } catch (err) {
+            if (signal?.aborted) throw new Error("Scan cancelled.");
+            if (attempt < maxRetries && hostKey === "ncbi") {
+              await sleep(900 * (attempt + 1));
+              continue;
+            }
+            return null;
           }
         }
-      } catch (_) {}
-    });
+        return null;
+      })();
 
-    // 2. Europe PMC with 5.5s circuit-breaker so slow EBI responses never stall OpenAlex or PubMed
-    let epmcTimeouts = 0;
-    const epmcTasks = plan.epmcProbes.slice(0, 6).map((p) => async () => {
-      if (epmcTimeouts >= 2) return;
-      try {
-        const r = await fetchBounded(
-          `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(p.anchorQuery)}&resultType=core&pageSize=4&format=json`,
-          signal,
-          5500
+      memo.set(url, p);
+      return p;
+    };
+
+    return {
+      openAlexKey,
+      getOpenAlexNote: () => openAlexNote,
+      fetchJson: (hostKey, url, timeoutMs = 10000) => fetchResilient(hostKey, url, timeoutMs, false, 2),
+      fetchText: (hostKey, url, timeoutMs = 13000) => fetchResilient(hostKey, url, timeoutMs, true, 2)
+    };
+  }
+
+  // Retrieve online candidate works strictly for ONE paragraph independently (paragraph-local PMIDs, PMCIDs & Wiki titles)
+  async function retrieveParagraphOnlineWorks(paraSentences, session, maxProbesPerPara = 10) {
+    const plan = buildParagraphSearchPlan(paraSentences, maxProbesPerPara);
+    const paraWorks = [];
+    const paraPmcIds = new Set();
+    const paraPmids = new Set();
+    const paraWikiTitles = new Set();
+    const oaKeySuffix = session.openAlexKey ? `&api_key=${encodeURIComponent(session.openAlexKey)}` : "";
+
+    const openAlexPromise = Promise.all(
+      plan.openAlexProbes.map(async (p) => {
+        const qStr = p.naturalQuery || p.anchorQuery;
+        const d = await session.fetchJson(
+          "openalex",
+          `https://api.openalex.org/works?search=${encodeURIComponent(qStr)}&per-page=5&select=id,doi,ids,title,authorships,abstract_inverted_index${oaKeySuffix}`,
+          9500
         );
-        if (r.ok) {
-          const d = await r.json();
-          const list = d?.resultList?.result || [];
-          for (const it of list) {
+        for (const it of d?.results || []) {
+          const title = stripHtml(it.title || "");
+          const abs = reconstructOpenAlexAbstract(it.abstract_inverted_index);
+          if (it.ids?.pmcid) {
+            const cleanPmc = String(it.ids.pmcid).replace(/^.*PMC/i, "").replace(/[^0-9]/g, "");
+            if (cleanPmc) paraPmcIds.add(cleanPmc);
+          }
+          if (it.ids?.pmid) {
+            const cleanPmid = String(it.ids.pmid).replace(/[^0-9]/g, "");
+            if (cleanPmid) paraPmids.add(cleanPmid);
+          }
+          if (title || abs) {
+            const authors = (it.authorships || [])
+              .slice(0, 4)
+              .map((a) => a?.author?.display_name || "")
+              .filter(Boolean)
+              .join(", ");
+            const url = it.doi || it.id || "";
+            paraWorks.push({
+              db: "OpenAlex",
+              title: title || "OpenAlex Scholarly Record",
+              authors,
+              url,
+              text: `${title}. ${abs}`
+            });
+          }
+        }
+      })
+    );
+
+    const epmcPromise = Promise.all(
+      plan.epmcProbes.map(async (p) => {
+        const d = await session.fetchJson(
+          "epmc",
+          `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(p.anchorQuery)}&resultType=core&pageSize=4&format=json`,
+          6500
+        );
+        const list = d?.resultList?.result || [];
+        for (const it of list) {
+          const title = stripHtml(it.title);
+          const abs = stripHtml(it.abstractText);
+          if (it.pmcid && (it.inEPMC === "Y" || it.inPMC === "Y")) {
+            paraPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
+          }
+          if (title || abs) {
+            const url = it.doi ? `https://doi.org/${it.doi}` : it.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${it.pmid}/` : "";
+            paraWorks.push({ db: "Europe PMC", title, authors: it.authorString || "", url, text: `${title}. ${abs}` });
+          }
+        }
+        if (list.length === 0 && p.phrase && p.phrase.split(/\s+/).length >= 5) {
+          const d2 = await session.fetchJson(
+            "epmc",
+            `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent('"' + p.phrase + '"')}&resultType=core&pageSize=3&format=json`,
+            6500
+          );
+          for (const it of d2?.resultList?.result || []) {
             const title = stripHtml(it.title);
             const abs = stripHtml(it.abstractText);
-            if (it.pmcid && (it.inEPMC === "Y" || it.inPMC === "Y")) {
-              discoveredPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
-            }
+            if (it.pmcid) paraPmcIds.add(String(it.pmcid).replace(/^PMC/i, ""));
             if (title || abs) {
               const url = it.doi ? `https://doi.org/${it.doi}` : it.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${it.pmid}/` : "";
-              allWorks.push({ db: "Europe PMC", title, authors: it.authorString || "", url, text: `${title}. ${abs}` });
+              paraWorks.push({ db: "Europe PMC", title, authors: it.authorString || "", url, text: `${title}. ${abs}` });
             }
           }
         }
-      } catch (_) {
-        epmcTimeouts++;
-      }
-    });
+      })
+    );
 
-    const crossrefTasks = plan.crossrefProbes.slice(0, 5).map((p, idx) => async () => {
-      try {
-        if (idx > 0) await sleep(1020);
-        const r = await fetchBounded(
+    const crossrefPromise = Promise.all(
+      plan.crossrefProbes.map(async (p) => {
+        const d = await session.fetchJson(
+          "crossref",
           `https://api.crossref.org/works?query=${encodeURIComponent(p.naturalQuery)}&rows=4&select=DOI,title,abstract,author,URL`,
-          signal,
           10000
         );
-        if (r.ok) {
-          const d = await r.json();
-          for (const it of d?.message?.items || []) {
-            const title = it.title?.[0] || "";
-            const abs = stripHtml(it.abstract);
-            if (title) {
-              const authors = (it.author || []).slice(0, 4).map((a) => a.family || "").filter(Boolean).join(", ");
-              allWorks.push({
-                db: "CrossRef",
-                title,
-                authors,
-                url: it.DOI ? `https://doi.org/${it.DOI}` : it.URL || "",
-                text: `${title}. ${abs}`
-              });
-            }
+        for (const it of d?.message?.items || []) {
+          const title = stripHtml(it.title?.[0] || "");
+          const abs = stripHtml(it.abstract);
+          if (title) {
+            const authors = (it.author || []).slice(0, 4).map((a) => a.family || "").filter(Boolean).join(", ");
+            paraWorks.push({
+              db: "CrossRef",
+              title,
+              authors,
+              url: it.DOI ? `https://doi.org/${it.DOI}` : it.URL || "",
+              text: `${title}. ${abs}`
+            });
           }
         }
-      } catch (_) {}
-    });
+      })
+    );
 
-    const wikiTitles = new Set();
-    const wikiTasks = plan.wikiProbes.map((p) => async () => {
-      try {
-        const sr = await fetchBounded(
+    const wikiPromise = Promise.all(
+      plan.wikiProbes.map(async (p) => {
+        const sd = await session.fetchJson(
+          "wiki",
           `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(p.wikiQuery)}&srlimit=2&format=json&origin=*`,
-          signal,
           9000
         );
-        if (sr.ok) {
-          const sd = await sr.json();
-          (sd?.query?.search || []).slice(0, 2).forEach((h) => {
-            if (h.title) wikiTitles.add(h.title);
-          });
-        }
-      } catch (_) {}
-    });
+        (sd?.query?.search || []).slice(0, 2).forEach((h) => {
+          if (h.title) paraWikiTitles.add(h.title);
+        });
+      })
+    );
 
-    // NCBI PubMed rate-spaced queue running in parallel with OpenAlex, Europe PMC, CrossRef & Wikipedia
-    const pubmedQueuePromise = (async () => {
-      for (const p of plan.pubmedProbes) {
-        if (signal.aborted) return;
-        try {
-          await sleep(360);
-          const r = await fetchBounded(
-            `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&sort=relevance&term=${encodeURIComponent(p.anchorQuery)}&retmax=5&retmode=json`,
-            signal,
-            10000
-          );
-          let ids = [];
-          if (r.ok) {
-            const d = await r.json();
-            ids = d?.esearchresult?.idlist || [];
-            ids.forEach((id) => pmids.add(id));
-          }
-          if (ids.length === 0 && p.phrase && p.phrase.split(/\s+/).length >= 5) {
-            await sleep(360);
-            const r2 = await fetchBounded(
-              `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&sort=relevance&term=${encodeURIComponent('"' + p.phrase + '"')}&retmax=4&retmode=json`,
-              signal,
-              9000
-            );
-            if (r2.ok) {
-              const d2 = await r2.json();
-              (d2?.esearchresult?.idlist || []).forEach((id) => pmids.add(id));
-            }
-          }
-        } catch (_) {}
-      }
-    })();
-
-    await Promise.all([
-      runPool(openAlexTasks, 2),
-      runPool(epmcTasks, 2),
-      runPool(crossrefTasks, 1),
-      runPool(wikiTasks, 2),
-      pubmedQueuePromise
-    ]);
-    if (signal.aborted) throw new Error("Scan cancelled.");
-
-    onStep(62, "Fetching matched PubMed, Wikipedia & PMC Full-Text records...");
-
-    if (wikiTitles.size > 0) {
-      const titlesArr = Array.from(wikiTitles).slice(0, 8);
-      try {
-        const er = await fetchBounded(
-          `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=${encodeURIComponent(titlesArr.join("|"))}&format=json&origin=*`,
-          signal,
+    const pubmedSearchPromise = Promise.all(
+      plan.pubmedProbes.map(async (p) => {
+        const d = await session.fetchJson(
+          "ncbi",
+          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&sort=relevance&term=${encodeURIComponent(p.anchorQuery)}&retmax=5&retmode=json`,
           10000
         );
-        if (er.ok) {
-          const ed = await er.json();
-          Object.values(ed?.query?.pages || {}).forEach((pg) => {
-            if (pg.title && pg.extract) {
-              allWorks.push({
-                db: "Wikipedia",
-                title: `Wikipedia — ${pg.title}`,
-                authors: "Wikipedia Contributors",
-                url: `https://en.wikipedia.org/wiki/${encodeURIComponent(pg.title.replace(/ /g, "_"))}`,
-                text: pg.extract.slice(0, 42000)
-              });
-            }
-          });
+        const ids = d?.esearchresult?.idlist || [];
+        ids.forEach((id) => paraPmids.add(String(id)));
+        if (ids.length === 0 && p.phrase && p.phrase.split(/\s+/).length >= 5) {
+          const d2 = await session.fetchJson(
+            "ncbi",
+            `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&sort=relevance&term=${encodeURIComponent('"' + p.phrase + '"')}&retmax=4&retmode=json`,
+            9500
+          );
+          (d2?.esearchresult?.idlist || []).forEach((id) => paraPmids.add(String(id)));
         }
-      } catch (_) {}
+      })
+    );
+
+    const pmcSearchPromise = Promise.all(
+      plan.pmcPhraseProbes.map(async (p) => {
+        const qTerm = p.phrase ? `"${p.phrase}"` : p.anchorQuery;
+        const d = await session.fetchJson(
+          "ncbi",
+          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pmc&sort=relevance&term=${encodeURIComponent(qTerm)}&retmax=3&retmode=json`,
+          10000
+        );
+        (d?.esearchresult?.idlist || []).forEach((id) => paraPmcIds.add(String(id).replace(/^PMC/i, "")));
+      })
+    );
+
+    await Promise.all([
+      openAlexPromise,
+      epmcPromise,
+      crossrefPromise,
+      wikiPromise,
+      pubmedSearchPromise,
+      pmcSearchPromise
+    ]);
+
+    // Hydrate paragraph-local Wikipedia titles (in deterministic sorted batches of 8 — zero truncation!)
+    if (paraWikiTitles.size > 0) {
+      const sortedTitles = Array.from(paraWikiTitles).sort();
+      for (let i = 0; i < sortedTitles.length; i += 8) {
+        const batch = sortedTitles.slice(i, i + 8);
+        const ed = await session.fetchJson(
+          "wiki",
+          `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=${encodeURIComponent(batch.join("|"))}&format=json&origin=*`,
+          10000
+        );
+        Object.values(ed?.query?.pages || {}).forEach((pg) => {
+          if (pg.title && pg.extract) {
+            paraWorks.push({
+              db: "Wikipedia",
+              title: `Wikipedia — ${pg.title}`,
+              authors: "Wikipedia Contributors",
+              url: `https://en.wikipedia.org/wiki/${encodeURIComponent(pg.title.replace(/ /g, "_"))}`,
+              text: pg.extract.slice(0, 42000)
+            });
+          }
+        });
+      }
     }
 
-    if (pmids.size > 0) {
-      try {
-        await sleep(360);
-        const ef = await fetchBounded(
-          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=${Array.from(pmids).slice(0, 28).join(",")}&retmode=xml`,
-          signal,
-          14000
+    // Hydrate paragraph-local PubMed IDs (in deterministic sorted batches of 25 — zero truncation!)
+    if (paraPmids.size > 0) {
+      const sortedPmids = Array.from(paraPmids).sort();
+      for (let i = 0; i < sortedPmids.length; i += 25) {
+        const batch = sortedPmids.slice(i, i + 25);
+        const xmlStr = await session.fetchText(
+          "ncbi",
+          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=${batch.join(",")}&retmode=xml`,
+          13000
         );
-        if (ef.ok) {
-          const xml = new DOMParser().parseFromString(await ef.text(), "text/xml");
+        if (xmlStr) {
+          const xml = new DOMParser().parseFromString(xmlStr, "text/xml");
           Array.from(xml.getElementsByTagName("PubmedArticle")).forEach((art) => {
             const pmid = art.getElementsByTagName("PMID")[0]?.textContent || "";
             const title = art.getElementsByTagName("ArticleTitle")[0]?.textContent || "";
@@ -1575,7 +1706,7 @@
               .filter(Boolean)
               .join(", ");
             if (title || abs) {
-              allWorks.push({
+              paraWorks.push({
                 db: "PubMed",
                 title,
                 authors,
@@ -1585,38 +1716,20 @@
             }
           });
         }
-      } catch (_) {}
+      }
     }
 
-    onStep(78, "Fetching PubMed Central Full-Text body paragraphs...");
-    for (const p of plan.pmcPhraseProbes.slice(0, 2)) {
-      if (signal.aborted) throw new Error("Scan cancelled.");
-      if (discoveredPmcIds.size >= 8) break;
-      try {
-        await sleep(360);
-        const qTerm = p.phrase ? `"${p.phrase}"` : p.anchorQuery;
-        const r = await fetchBounded(
-          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pmc&sort=relevance&term=${encodeURIComponent(qTerm)}&retmax=3&retmode=json`,
-          signal,
-          12000
-        );
-        if (r.ok) {
-          const d = await r.json();
-          (d?.esearchresult?.idlist || []).forEach((id) => discoveredPmcIds.add(String(id).replace(/^PMC/i, "")));
-        }
-      } catch (_) {}
-    }
-
-    if (discoveredPmcIds.size > 0) {
-      try {
-        await sleep(360);
-        const ef = await fetchBounded(
-          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${Array.from(discoveredPmcIds).slice(0, 7).join(",")}&retmode=xml`,
-          signal,
+    // Hydrate paragraph-local PMC Full-Text XML (deterministically sorted, up to 6 full-text articles per paragraph)
+    if (paraPmcIds.size > 0) {
+      const sortedPmc = Array.from(paraPmcIds).filter(Boolean).sort().slice(0, 6);
+      if (sortedPmc.length > 0) {
+        const xmlStr = await session.fetchText(
+          "ncbi",
+          `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${sortedPmc.join(",")}&retmode=xml`,
           14000
         );
-        if (ef.ok) {
-          const xml = new DOMParser().parseFromString(await ef.text(), "text/xml");
+        if (xmlStr) {
+          const xml = new DOMParser().parseFromString(xmlStr, "text/xml");
           Array.from(xml.getElementsByTagName("article")).forEach((art) => {
             const title = art.getElementsByTagName("article-title")[0]?.textContent?.replace(/\s+/g, " ").trim() || "PubMed Central Article";
             let pmc = "";
@@ -1633,9 +1746,9 @@
             const paras = Array.from(art.getElementsByTagName("p"))
               .map((p) => p.textContent.replace(/\s+/g, " ").trim())
               .filter((t) => t.split(/\s+/).length >= 6)
-              .slice(0, 120);
+              .slice(0, 140);
             if (paras.length) {
-              allWorks.push({
+              paraWorks.push({
                 db: "PMC Full-Text",
                 title,
                 authors,
@@ -1645,19 +1758,51 @@
             }
           });
         }
-      } catch (_) {}
+      }
     }
+
+    // Sort deterministically before deduplicating so Promise.all network timing never changes candidate order!
+    paraWorks.sort((a, b) => {
+      const ka = `${a.db}::${(a.url || a.title).toLowerCase()}`;
+      const kb = `${b.db}::${(b.url || b.title).toLowerCase()}`;
+      return ka.localeCompare(kb) || b.text.length - a.text.length;
+    });
 
     const deduped = [];
     const seen = new Set();
-    for (const w of allWorks) {
+    for (const w of paraWorks) {
       const k = `${w.db}::${(w.url || w.title).toLowerCase()}`;
       if (seen.has(k)) continue;
       seen.add(k);
-      countWork(w.db);
       deduped.push(w);
     }
-    return { works: deduped, byDb, openAlexNote };
+    return deduped;
+  }
+
+  function worksToCandidateSentences(works) {
+    const out = [];
+    if (!works || !works.length) return out;
+    for (let wIdx = 0; wIdx < works.length; wIdx++) {
+      const w = works[wIdx];
+      const paras = w.text.split(/\n+/);
+      for (let pIdx = 0; pIdx < paras.length; pIdx++) {
+        const sents = splitSentences(paras[pIdx]);
+        for (let sIdx = 0; sIdx < sents.length; sIdx++) {
+          const st = sents[sIdx];
+          if (countWordsFast(st) >= 5) {
+            out.push({
+              db: w.db,
+              cat: "online",
+              title: w.title,
+              authors: w.authors,
+              url: w.url,
+              text: st
+            });
+          }
+        }
+      }
+    }
+    return out;
   }
 
   // ==================== INDEPENDENT SENTENCE & SUB-CLAUSE MOSAIC ALIGNMENT ====================
@@ -1676,6 +1821,7 @@
 
     let best = null;
     let bestRank = 0;
+    let bestTieKey = "";
 
     for (const cIdx of bigramCandSet) {
       const cand = pool[cIdx];
@@ -1683,8 +1829,10 @@
       const al = alignPrepared(segText, segToks, cand, minW, charOffsetBase);
       if (al) {
         const rank = al.similarity + (al.matchType === "exact" ? 0.16 : 0.05);
-        if (rank > bestRank) {
+        const tieKey = `${cand.db}::${cand.title}::${cand.text.length}`;
+        if (rank > bestRank + 1e-9 || (Math.abs(rank - bestRank) <= 1e-9 && (!bestTieKey || tieKey < bestTieKey))) {
           bestRank = rank;
+          bestTieKey = tieKey;
           const isSelf =
             cand.cat === "My Published Papers" ||
             (surname.length >= 3 && cand.authors.toLowerCase().includes(surname));
@@ -1698,7 +1846,6 @@
             url: cand.url,
             matchedText: cand.text
           };
-          if (al.similarity >= 0.99 && al.matchType === "exact") break;
         }
       }
     }
@@ -1726,8 +1873,10 @@
 
         const cand = pool[cIdx];
         const ps = scoreSemanticParaphrase(segText, segToks, qProf, cand, coherentSourceKeys, charOffsetBase);
-        if (ps && ps.similarity > bestRank) {
+        const tieKey = `${cand.db}::${cand.title}::${cand.text.length}`;
+        if (ps && (ps.similarity > bestRank + 1e-9 || (Math.abs(ps.similarity - bestRank) <= 1e-9 && (!bestTieKey || tieKey < bestTieKey)))) {
           bestRank = ps.similarity;
+          bestTieKey = tieKey;
           const isSelf =
             cand.cat === "My Published Papers" ||
             (surname.length >= 3 && cand.authors.toLowerCase().includes(surname));
@@ -1792,7 +1941,12 @@
           clauseHits.length > 0 &&
           (!wholeMatch || distinctClauseSources >= 2 || clauseWordsSum > wholeMatch.matchedWords)
         ) {
-          const primary = [...clauseHits].sort((a, b) => b.matchedWords - a.matchedWords)[0];
+          const primary = [...clauseHits].sort(
+            (a, b) =>
+              b.matchedWords - a.matchedWords ||
+              b.similarity - a.similarity ||
+              `${a.db}::${a.title}`.localeCompare(`${b.db}::${b.title}`)
+          )[0];
           matches[s.index] = {
             ...primary,
             matchedWords: Math.min(s.wordCount, clauseWordsSum),
@@ -2053,10 +2207,10 @@
       const minW = $("chk-excl-small").checked ? 9 : 6;
       const surname = $("author-surname").value.trim().toLowerCase();
 
-      const rawCandidatePool = [];
+      const localCorpusPool = [];
       corpus.forEach((doc) => {
         doc.sents.forEach((st) => {
-          rawCandidatePool.push({
+          localCorpusPool.push({
             db: `Local (${doc.category})`,
             cat: doc.category,
             title: doc.title,
@@ -2067,53 +2221,108 @@
         });
       });
 
+      // Group sentences by paragraph so every paragraph runs independent candidate retrieval & independent TF-IDF / alignment scoring!
+      const paraMap = new Map();
+      for (let i = 0; i < parsed.sentences.length; i++) {
+        const s = parsed.sentences[i];
+        if (!paraMap.has(s.paragraphIndex)) paraMap.set(s.paragraphIndex, []);
+        paraMap.get(s.paragraphIndex).push(s);
+      }
+      const paraGroups = Array.from(paraMap.entries()).map(([paragraphIndex, sentences]) => ({
+        paragraphIndex,
+        sentences
+      }));
+
+      // Symmetric per-paragraph probe budget (identical = 10 for 1..8 paragraphs so P1, P2, P1+P2, and P2+P1 query identically!)
+      const maxProbesPerPara = paraGroups.length <= 8 ? 10 : paraGroups.length <= 20 ? 5 : 3;
+      const paraOnlineWorks = new Array(paraGroups.length).fill(null).map(() => []);
+
       let onlineWorksCount = 0;
       let dbSummary = {};
       let openAlexNote = "";
-      if ($("chk-online").checked) {
+
+      if ($("chk-online").checked && paraGroups.length > 0) {
         const oaKey = $("openalex-key")?.value.trim() || "";
         try { if (oaKey) localStorage.setItem("veriscient_openalex_key_v1", oaKey); } catch (_) {}
-        const resOnline = await queryOnlineDatabases(parsed.sentences, signal, setStep, oaKey);
-        const { works, byDb } = resOnline;
-        openAlexNote = resOnline.openAlexNote || "";
-        onlineWorksCount = works.length;
-        dbSummary = byDb;
+        const session = createSharedOnlineSession(signal, oaKey);
 
-        for (let wIdx = 0; wIdx < works.length; wIdx++) {
-          if (wIdx > 0 && wIdx % 12 === 0) await yieldToUI();
-          const w = works[wIdx];
-          const paras = w.text.split(/\n+/);
-          for (let pIdx = 0; pIdx < paras.length; pIdx++) {
-            const sents = splitSentences(paras[pIdx]);
-            for (let sIdx = 0; sIdx < sents.length; sIdx++) {
-              const st = sents[sIdx];
-              if (countWordsFast(st) >= 5) {
-                rawCandidatePool.push({
-                  db: w.db,
-                  cat: "online",
-                  title: w.title,
-                  authors: w.authors,
-                  url: w.url,
-                  text: st
-                });
-              }
+        let completedParas = 0;
+        let cursor = 0;
+        const workerCount = Math.min(3, paraGroups.length);
+        setStep(24, `Querying OpenAlex, PubMed, Europe PMC, CrossRef & Wikipedia independently across ${paraGroups.length} paragraph(s)...`);
+
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (cursor < paraGroups.length) {
+              if (signal.aborted) throw new Error("Scan cancelled.");
+              const gIdx = cursor++;
+              const pg = paraGroups[gIdx];
+              paraOnlineWorks[gIdx] = await retrieveParagraphOnlineWorks(pg.sentences, session, maxProbesPerPara);
+              completedParas++;
+              const pct = 24 + Math.round((completedParas / Math.max(paraGroups.length, 1)) * 56);
+              setStep(
+                pct,
+                `Retrieved candidate literature for ${completedParas} / ${paraGroups.length} paragraph(s)...`
+              );
             }
+          })
+        );
+
+        openAlexNote = session.getOpenAlexNote();
+        const globalWorksSeen = new Set();
+        const rawDbCounts = {};
+        for (let gIdx = 0; gIdx < paraOnlineWorks.length; gIdx++) {
+          for (const w of paraOnlineWorks[gIdx]) {
+            const wk = `${w.db}::${(w.url || w.title).toLowerCase()}`;
+            if (globalWorksSeen.has(wk)) continue;
+            globalWorksSeen.add(wk);
+            rawDbCounts[w.db] = (rawDbCounts[w.db] || 0) + 1;
           }
         }
+        onlineWorksCount = globalWorksSeen.size;
+        Object.keys(rawDbCounts)
+          .sort()
+          .forEach((k) => {
+            dbSummary[k] = rawDbCounts[k];
+          });
       }
 
       if (signal.aborted) throw new Error("Scan cancelled.");
-      setStep(84, `Building TF-IDF concept & subword vectors for ${rawCandidatePool.length.toLocaleString()} source sentences...`);
+      setStep(82, `Scoring ${paraGroups.length} paragraph(s) independently with isolated TF-IDF & alignment pools...`);
       await yieldToUI();
 
-      const { matches, totalIndexedCandidates } = await alignDocumentSentences(
-        parsed.sentences,
-        rawCandidatePool,
-        minW,
-        surname,
-        signal,
-        setStep
-      );
+      const matches = {};
+      const uniqueOnlineCandidateKeys = new Set();
+
+      for (let gIdx = 0; gIdx < paraGroups.length; gIdx++) {
+        if (signal.aborted) throw new Error("Scan cancelled.");
+        const pg = paraGroups[gIdx];
+        const paraCands = worksToCandidateSentences(paraOnlineWorks[gIdx]);
+        for (let c = 0; c < paraCands.length; c++) {
+          const pc = paraCands[c];
+          uniqueOnlineCandidateKeys.add(`${pc.db}::${pc.title}::${pc.text}`);
+        }
+
+        const pgPool = localCorpusPool.length > 0 ? [...localCorpusPool, ...paraCands] : paraCands;
+        const pct = 84 + Math.round(((gIdx + 1) / Math.max(paraGroups.length, 1)) * 13);
+        setStep(
+          pct,
+          `Aligning paragraph ${gIdx + 1} / ${paraGroups.length} (${pgPool.length.toLocaleString()} isolated source sentences)...`
+        );
+
+        const { matches: pgMatches } = await alignDocumentSentences(
+          pg.sentences,
+          pgPool,
+          minW,
+          surname,
+          signal,
+          null
+        );
+        Object.assign(matches, pgMatches);
+        if (gIdx % 3 === 2) await yieldToUI();
+      }
+
+      const totalIndexedCandidates = localCorpusPool.length + uniqueOnlineCandidateKeys.size;
 
       parsed.sentences.forEach((s) => {
         delete s.toks;
@@ -2154,7 +2363,7 @@
 
       const denom = Math.max(parsed.bodyWords, 1);
       const sources = Array.from(srcAgg.values())
-        .sort((a, b) => b.words - a.words)
+        .sort((a, b) => b.words - a.words || b.sentenceHits - a.sentenceHits || a.key.localeCompare(b.key))
         .map((s, idx) => ({
           ...s,
           num: idx + 1,
@@ -2252,8 +2461,8 @@
 
     $("coverage-banner").innerHTML = `
       <span>
-        <strong>Sentence-Level Coverage (v4.3 + OpenAlex):</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
-        (<strong>${r.parsed.bodyWords.toLocaleString()}</strong> words) independently against
+        <strong>Sentence-Level Coverage (v4.4 + OpenAlex):</strong> Evaluated <strong>${totalSents.toLocaleString()}</strong> sentences
+        (<strong>${r.parsed.bodyWords.toLocaleString()}</strong> words) independently across <strong>${r.parsed.paragraphs.length.toLocaleString()}</strong> paragraph(s) against
         <strong>${r.totalCandidates.toLocaleString()}</strong> source sentences
         (${r.onlineWorksCount} online works${dbText ? " — " + esc(dbText) : ""}, ${corpus.length} local corpus docs)${onlineZeroWarning}${oaNotice}
       </span>
@@ -2365,7 +2574,7 @@
     if (flaggedWrap && flaggedList) {
       const flaggedEntries = r.parsed.sentences
         .filter((s) => r.matches[s.index])
-        .slice(0, 80);
+        .slice(0, 500);
 
       if (!flaggedEntries.length) {
         flaggedList.innerHTML = `<div style="font-size: 0.84rem; color: var(--status-clean-ink); font-weight: 600;">No copied, mosaic, or paraphrased sentences detected across ${totalSents} evaluated sentences.</div>`;
@@ -2466,7 +2675,7 @@
     (terms || []).forEach((t) => {
       if (t.length < 3) return;
       const safe = t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      out = out.replace(new RegExp(`\\b(${safe})\\w*\\b`, "gi"), '<span class="term-hit">$1</span>');
+      out = out.replace(new RegExp(`\\b(${safe}\\w*)\\b`, "gi"), '<span class="term-hit">$1</span>');
     });
     return out;
   }
